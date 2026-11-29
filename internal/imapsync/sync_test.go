@@ -641,16 +641,11 @@ func TestRequestsWhileOffline(t *testing.T) {
 
 func TestAppendSentAndDraft(t *testing.T) {
 	e := newEnv(t, "Sent")
-	// The test server has no SPECIAL-USE, so flag Sent in the cache by hand,
-	// after the one folder refresh a long poll interval allows.
+	// Only the first folder refresh, so the hand-set \Sent stays.
 	e.syncer.acct.Folders.PollInterval = time.Hour
 	e.start()
 	defer e.stop()
-	e.eventually("Sent listed", func() bool { _, ok := e.folder("Sent"); return ok })
-	sent, _ := e.folder("Sent")
-	if err := e.db.SetFolderInfo(context.Background(), sent.ID, "/", `\Sent`); err != nil {
-		t.Fatal(err)
-	}
+	sent := e.markSpecial("Sent", `\Sent`)
 
 	raw := []byte("From: me@example.com\r\nTo: bob@example.com\r\nSubject: Sent copy\r\nMessage-ID: <copy@x>\r\n\r\nHi\r\n")
 	if err := e.syncer.AppendSent(reqCtx(t), raw); err != nil {
@@ -788,6 +783,21 @@ func TestServerName(t *testing.T) {
 	}
 }
 
+// markSpecial flags a folder in the cache as SPECIAL-USE would, since the
+// test server has none. The folder refresh writes each folder's delimiter
+// and special-use flag right after listing it, so wait for the delimiter
+// first, or that write clears the flag again. Every later refresh clears it
+// too: use a poll interval longer than the test.
+func (e *env) markSpecial(name, attr string) cache.Folder {
+	e.t.Helper()
+	e.eventually(name+" listed", func() bool { f, ok := e.folder(name); return ok && f.Delimiter != "" })
+	f, _ := e.folder(name)
+	if err := e.db.SetFolderInfo(context.Background(), f.ID, f.Delimiter, attr); err != nil {
+		e.t.Fatal(err)
+	}
+	return f
+}
+
 func (e *env) appendRaw(mailbox, msg string) {
 	e.t.Helper()
 	cmd := e.phone.Append(mailbox, int64(len(msg)), nil)
@@ -810,13 +820,11 @@ func TestSearch(t *testing.T) {
 	e.appendRaw("Archive", "From: Kim <kim@example.org>\r\nSubject: paperwork\r\nMessage-ID: <body@example.org>\r\n"+
 		"Date: Wed, 04 Nov 2026 12:00:00 +0200\r\n\r\nThe invoice is attached.\r\n")
 	e.appendTo("Trash", "Invoice for May")
+	// Only the first folder refresh, so the hand-set \Trash stays.
+	e.syncer.acct.Folders.PollInterval = time.Hour
 	e.start()
 	defer e.stop()
-	e.eventually("folders listed", func() bool { _, ok := e.folder("Trash"); return ok })
-	trash, _ := e.folder("Trash")
-	if err := e.db.SetFolderInfo(context.Background(), trash.ID, "/", `\Trash`); err != nil {
-		t.Fatal(err)
-	}
+	e.markSpecial("Trash", `\Trash`)
 	e.eventually("INBOX synced", func() bool { return len(e.uids("INBOX")) == 1 })
 
 	var found []Found
