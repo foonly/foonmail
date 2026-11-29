@@ -103,6 +103,13 @@ left out. Without a Vulkan driver, `make TAGS=` builds both renderers and Gio
 picks OpenGL ES; foonmail then tells Mesa not to wait for vsync, which avoids
 the freeze with Mesa drivers.
 
+Both are workarounds for a bug in Gio v0.10.3 that is fixed on Gio's main
+branch. When Gio releases a version newer than v0.10.3, upgrade and try to
+remove the vsync override (`cmd/foonmail/vblank.go` and its test). Check
+first that an OpenGL ES build (`make TAGS=novulkan`) no longer freezes when
+the window is resized on a hidden workspace. Keeping the `noopengl` tag is
+optional after that.
+
 ## Configuration
 
 Copy `config.example.toml` to `~/.config/foonmail/config.toml` (or point

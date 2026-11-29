@@ -23,6 +23,10 @@ import "unsafe"
 // uses the copy of the environment Go took at startup, so programs foonmail
 // starts (the browser, the editor) don't inherit it. A vblank_mode the user
 // set is kept.
+//
+// Gio's main branch sets the swap interval after MakeCurrent. Once a release
+// newer than v0.10.3 has that fix, upgrade and remove this file and its test
+// (see README).
 func init() {
 	name, val := C.CString("vblank_mode"), C.CString("0")
 	C.setenv(name, val, 0)
