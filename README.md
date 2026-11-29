@@ -96,9 +96,12 @@ make install    # into ~/.local, then enables and starts foonmaild
 `make uninstall` removes all of that again. It leaves your config, cache and
 outbox alone. `make help` lists all the targets.
 
-The build uses the `novulkan` tag, so Gio draws with OpenGL ES and the
-`vulkan-headers` package isn't needed. If you have it installed, you can
-build with `make TAGS=`.
+The build uses the `noopengl` tag, so Gio draws with Vulkan. That needs the
+`vulkan-headers` package to build and a Vulkan driver to run. Gio's OpenGL ES
+path can freeze the window while it's on a hidden Hyprland workspace, so it's
+left out. Without a Vulkan driver, `make TAGS=` builds both renderers and Gio
+picks OpenGL ES; foonmail then tells Mesa not to wait for vsync, which avoids
+the freeze with Mesa drivers.
 
 ## Configuration
 

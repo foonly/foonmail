@@ -1,9 +1,10 @@
 # foonmail build helpers.
 #
-# Gio's Vulkan renderer needs the vulkan-headers package at build time. The
-# novulkan tag leaves it out and Gio draws with OpenGL ES instead. Override
-# with `make TAGS=` once vulkan-headers is installed.
-TAGS ?= novulkan
+# The noopengl tag makes Gio draw with Vulkan: on Wayland it otherwise
+# prefers OpenGL ES, whose eglSwapBuffers can hang while the window is on a
+# hidden Hyprland workspace (see cmd/foonmail/vblank.go). Building needs the
+# vulkan-headers package; running needs a Vulkan driver.
+TAGS ?= noopengl
 GO   ?= go
 GOFLAGS_ALL = -tags=$(TAGS)
 

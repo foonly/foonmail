@@ -21,12 +21,13 @@ jobs:
           go-version-file: go.mod
 
       - name: Install build dependencies
-        # Gio's Wayland/X11 and OpenGL ES headers; dbus-daemon for the tests.
+        # Gio's Wayland/X11 and Vulkan headers, the OpenGL ES ones for the
+        # tests' headless renderer, and dbus-daemon for the tests.
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwayland-dev libx11-dev libx11-xcb-dev libxkbcommon-x11-dev \
-            libgles-dev libegl-dev libffi-dev libxcursor-dev \
+            libgles-dev libegl-dev libvulkan-dev libffi-dev libxcursor-dev \
             libxfixes-dev dbus
 
       - name: Test
