@@ -1,5 +1,19 @@
 # Changelog
 
+### v1.1.1 (2026-11-29)
+
+#### Bug Fixes
+
+- foonmail: draw with Vulkan so a hidden window can't hang in eglSwapBuffers (5241a18)
+
+#### Documentation
+
+- regroup the v1.0.0 changelog under conventional headings (8f71afe)
+
+#### Tests
+
+- imapsync: don't let the folder refresh undo a hand-set special-use flag (1d748aa)
+
 ## v1.1.0 (2026-11-19)
 
 #### Features
