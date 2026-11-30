@@ -315,9 +315,14 @@ func (o *Outbox) copyToSent(ctx context.Context, it Item) {
 		return
 	}
 	if err := o.opts.Copier.AppendSent(ctx, it.Account, it.Stored); err != nil {
-		next := o.opts.Now().Add(backoff(it.Attempts))
-		o.recordOutcome(ctx, it.ID, Sent, next, "copying to Sent: "+err.Error(), false)
-		o.log.Info("copy to Sent will be retried", "id", it.ID, "err", err)
+		if it.Attempts+1 >= maxAttempts*2 {
+			o.recordOutcome(ctx, it.ID, Done, o.opts.Now(), "copying to Sent gave up: "+err.Error(), true)
+			o.log.Warn("giving up copying sent message to Sent", "id", it.ID, "err", err)
+			return
+		}
+		next := o.opts.Now().Add(backoff(it.Attempts + 1))
+		o.recordOutcome(ctx, it.ID, Sent, next, "copying to Sent: "+err.Error(), true)
+		o.log.Info("copy to Sent will be retried", "id", it.ID, "at", next, "err", err)
 		return
 	}
 	o.recordOutcome(ctx, it.ID, Done, o.opts.Now(), "", false)

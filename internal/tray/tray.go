@@ -10,10 +10,12 @@
 package tray
 
 import (
+	"context"
 	"fmt"
 	"log/slog"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 	"github.com/godbus/dbus/v5/introspect"
@@ -64,6 +66,8 @@ type Tray struct {
 	log        *slog.Logger
 	onActivate func()
 	signals    chan *dbus.Signal
+	matchOpts  []dbus.MatchOption
+	closeOnce  sync.Once
 
 	mu    sync.Mutex
 	state State
@@ -135,11 +139,12 @@ func New(conn *dbus.Conn, id string, initial State, onActivate func(), menu []Me
 		return nil, fmt.Errorf("bus name %s is taken", t.name)
 	}
 
-	if err := conn.AddMatchSignal(
+	t.matchOpts = []dbus.MatchOption{
 		dbus.WithMatchInterface("org.freedesktop.DBus"),
 		dbus.WithMatchMember("NameOwnerChanged"),
 		dbus.WithMatchArg(0, watcherName),
-	); err != nil {
+	}
+	if err := conn.AddMatchSignal(t.matchOpts...); err != nil {
 		return nil, err
 	}
 	conn.Signal(t.signals)
@@ -152,9 +157,9 @@ func New(conn *dbus.Conn, id string, initial State, onActivate func(), menu []Me
 // Set changes what the icon shows, telling the host about each change.
 func (t *Tray) Set(s State) {
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	old := t.state
 	t.state = s
-	t.mu.Unlock()
 
 	if s.Status != old.Status {
 		t.props.SetMust(itemIface, "Status", string(s.Status))
@@ -175,9 +180,12 @@ func (t *Tray) Set(s State) {
 
 // Close removes the item from the tray.
 func (t *Tray) Close() {
-	t.conn.RemoveSignal(t.signals)
-	close(t.signals)
-	t.conn.ReleaseName(t.name)
+	t.closeOnce.Do(func() {
+		t.conn.RemoveSignal(t.signals)
+		_ = t.conn.RemoveMatchSignal(t.matchOpts...)
+		close(t.signals)
+		_, _ = t.conn.ReleaseName(t.name)
+	})
 }
 
 func (t *Tray) emit(signal string, args ...any) {
@@ -188,8 +196,10 @@ func (t *Tray) emit(signal string, args ...any) {
 
 // register announces the item to the tray host, if one is running.
 func (t *Tray) register() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	err := t.conn.Object(watcherName, watcherPath).
-		Call(watcherName+".RegisterStatusNotifierItem", 0, t.name).Err
+		CallWithContext(ctx, watcherName+".RegisterStatusNotifierItem", 0, t.name).Err
 	if err != nil {
 		t.log.Info("tray: no tray host yet; will register when one appears", "err", err)
 		return

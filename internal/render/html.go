@@ -66,6 +66,8 @@ type listState struct {
 	n       int
 }
 
+const maxDOMDepth = 256
+
 type htmlConv struct {
 	lines    []outLine
 	cur      strings.Builder
@@ -75,12 +77,14 @@ type htmlConv struct {
 	written  int  // characters written so far, to tell whether a link had text
 
 	depth       int // current quote depth
+	domDepth    int // current HTML recursion depth
 	pre         int
 	lists       []listState
 	outlookRest bool // everything from here on is an Outlook-quoted original
 
 	links       *numberer
 	linkPending bool // a link's span starts at the next word
+	resized     map[*html.Node]bool
 }
 
 func htmlToText(src string, links *numberer) converted {
@@ -88,13 +92,19 @@ func htmlToText(src string, links *numberer) converted {
 	if err != nil {
 		return converted{text: tidy(src)}
 	}
-	c := &htmlConv{links: links}
+	c := &htmlConv{links: links, resized: map[*html.Node]bool{}}
 	c.node(doc)
 	c.endLine()
 	return converted{text: c.render(), links: links.links}
 }
 
 func (c *htmlConv) node(n *html.Node) {
+	if c.domDepth >= maxDOMDepth {
+		return
+	}
+	c.domDepth++
+	defer func() { c.domDepth-- }()
+
 	switch n.Type {
 	case html.TextNode:
 		c.text(n.Data)
@@ -107,7 +117,7 @@ func (c *htmlConv) node(n *html.Node) {
 		return
 	}
 
-	if skipped[n.DataAtom] || isHidden(n) {
+	if skipped[n.DataAtom] || c.isHidden(n) {
 		return
 	}
 
@@ -343,7 +353,7 @@ func (c *htmlConv) render() string {
 	return tidy(b.String())
 }
 
-func isHidden(n *html.Node) bool {
+func (c *htmlConv) isHidden(n *html.Node) bool {
 	for _, a := range n.Attr {
 		switch a.Key {
 		case "hidden":
@@ -354,7 +364,7 @@ func isHidden(n *html.Node) bool {
 			if hiddenStyle.MatchString(a.Val) {
 				return true
 			}
-			if zeroFont.MatchString(a.Val) && !resizedInside(n) {
+			if zeroFont.MatchString(a.Val) && !c.resizedInside(n) {
 				return true
 			}
 		}
@@ -363,17 +373,24 @@ func isHidden(n *html.Node) bool {
 }
 
 // resizedInside says whether an element inside n sets a visible font
-// size, or has a font element with a size.
-func resizedInside(n *html.Node) bool {
-	for c := n.FirstChild; c != nil; c = c.NextSibling {
-		if c.Type != html.ElementNode {
+// size, or has a font element with a size. Memoized so nested font-size:0
+// wrappers stay O(N) instead of O(N²).
+func (c *htmlConv) resizedInside(n *html.Node) bool {
+	if v, ok := c.resized[n]; ok {
+		return v
+	}
+	res := false
+	for ch := n.FirstChild; ch != nil; ch = ch.NextSibling {
+		if ch.Type != html.ElementNode {
 			continue
 		}
-		if fontSize.MatchString(attr(c, "style")) || (c.DataAtom == atom.Font && attr(c, "size") != "") || resizedInside(c) {
-			return true
+		if fontSize.MatchString(attr(ch, "style")) || (ch.DataAtom == atom.Font && attr(ch, "size") != "") || c.resizedInside(ch) {
+			res = true
+			break
 		}
 	}
-	return false
+	c.resized[n] = res
+	return res
 }
 
 func attr(n *html.Node, key string) string {

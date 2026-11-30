@@ -39,6 +39,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -250,48 +251,65 @@ func (c *Client) Subscribe() (events <-chan Event, stop func(), err error) {
 	}
 	sigs := make(chan *dbus.Signal, 32)
 	out := make(chan Event, 32)
+	done := make(chan struct{})
+	var once sync.Once
 	c.conn.Signal(sigs)
+	send := func(ev Event) bool {
+		select {
+		case out <- ev:
+			return true
+		case <-done:
+			return false
+		}
+	}
 	go func() {
 		defer close(out)
 		for s := range sigs {
+			var ok = true
 			switch s.Name {
 			case SignalFolderChanged:
 				if len(s.Body) == 1 {
-					if id, ok := s.Body[0].(int64); ok {
-						out <- FolderChanged{FolderID: id}
+					if id, valid := s.Body[0].(int64); valid {
+						ok = send(FolderChanged{FolderID: id})
 					}
 				}
 			case SignalStatusChanged:
-				out <- StatusChanged{}
+				ok = send(StatusChanged{})
 			case SignalOutboxChanged:
-				out <- OutboxChanged{}
+				ok = send(OutboxChanged{})
 			case SignalSearchFound:
 				var ev SearchFound
 				if dbus.Store(s.Body, &ev.Search, &ev.FolderID, &ev.UIDs, &ev.InBody) == nil {
-					out <- ev
+					ok = send(ev)
 				}
 			case SignalSearchProgress:
 				var ev SearchProgress
 				if dbus.Store(s.Body, &ev.Search, &ev.FolderID, &ev.Folder, &ev.N, &ev.Of, &ev.InBody) == nil {
-					out <- ev
+					ok = send(ev)
 				}
 			case SignalSearchSkipped:
 				var ev SearchSkipped
 				if dbus.Store(s.Body, &ev.Search, &ev.FolderID, &ev.Folder, &ev.InBody, &ev.Reason) == nil {
-					out <- ev
+					ok = send(ev)
 				}
 			case SignalSearchDone:
 				var ev SearchDone
 				if dbus.Store(s.Body, &ev.Search, &ev.Err) == nil {
-					out <- ev
+					ok = send(ev)
 				}
+			}
+			if !ok {
+				return
 			}
 		}
 	}()
 	return out, func() {
-		c.conn.RemoveSignal(sigs)
-		c.conn.RemoveMatchSignal(opts...)
-		close(sigs)
+		once.Do(func() {
+			close(done)
+			c.conn.RemoveSignal(sigs)
+			c.conn.RemoveMatchSignal(opts...)
+			close(sigs)
+		})
 	}, nil
 }
 

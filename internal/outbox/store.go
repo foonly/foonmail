@@ -107,13 +107,24 @@ func openStore(path string) (*store, error) {
 		return nil, fmt.Errorf("outbox %s is newer than this foonmail", path)
 	}
 	for v := version; v < len(migrations); v++ {
-		if _, err := db.Exec(migrations[v]); err != nil {
+		tx, err := db.Begin()
+		if err != nil {
 			db.Close()
 			return nil, fmt.Errorf("outbox migration %d: %w", v+1, err)
 		}
-		if _, err := db.Exec(fmt.Sprintf("PRAGMA user_version = %d", v+1)); err != nil {
+		if _, err := tx.Exec(migrations[v]); err != nil {
+			tx.Rollback()
+			db.Close()
+			return nil, fmt.Errorf("outbox migration %d: %w", v+1, err)
+		}
+		if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version = %d", v+1)); err != nil {
+			tx.Rollback()
 			db.Close()
 			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("outbox migration %d: %w", v+1, err)
 		}
 	}
 	tightenDBFiles(path)

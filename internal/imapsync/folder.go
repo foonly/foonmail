@@ -72,10 +72,14 @@ func (s *Syncer) syncSelected(ctx context.Context, c *imapclient.Client, f cache
 			return res, err
 		}
 	}
-	res.uids = make([]uint32, len(all))
-	for i, m := range all {
-		res.uids[i] = uint32(m.UID)
+	res.uids = make([]uint32, 0, len(all))
+	for _, m := range all {
+		if m.UID != 0 {
+			res.uids = append(res.uids, uint32(m.UID))
+		}
 	}
+	slices.Sort(res.uids)
+	res.uids = slices.Compact(res.uids)
 	addedUIDs, removed := diffUIDs(known, res.uids)
 	res.removed = removed
 	if err := s.db.RemoveUIDs(ctx, f.ID, removed); err != nil {

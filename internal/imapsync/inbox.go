@@ -61,7 +61,7 @@ func (s *Syncer) inboxSession(ctx context.Context, wake <-chan struct{}) error {
 			}
 		}
 	}
-	c, err := s.connect(&imapclient.UnilateralDataHandler{
+	c, err := s.connect(ctx, &imapclient.UnilateralDataHandler{
 		Expunge: func(seq uint32) { push(serverEvent{kind: evExpunge, n: seq}) },
 		Mailbox: func(d *imapclient.UnilateralDataMailbox) {
 			if d.NumMessages != nil {

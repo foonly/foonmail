@@ -391,3 +391,28 @@ func TestHeaderInjectionSanitized(t *testing.T) {
 		t.Errorf("From name contains newline: %+v", m.From)
 	}
 }
+
+func TestDeepZeroFontNoQuadraticHang(t *testing.T) {
+	// 200 nested font-size:0 wrappers around visible text stay linear-time.
+	const depth = 200
+	var b strings.Builder
+	for range depth {
+		b.WriteString(`<div style="font-size:0">`)
+	}
+	b.WriteString(`<span style="font-size:14px">Visible</span>`)
+	for range depth {
+		b.WriteString(`</div>`)
+	}
+	m := mustRender(t, raw([]string{"Content-Type: text/html; charset=utf-8"}, b.String()), Options{})
+	if !strings.Contains(m.Text, "Visible") {
+		t.Errorf("lost visible text inside nested font-size:0: %q", m.Text)
+	}
+}
+
+func TestSafeFilenameLengthCap(t *testing.T) {
+	long := strings.Repeat("a", 300) + ".pdf"
+	got := SafeFilename(long)
+	if len(got) > maxFilename || !strings.HasSuffix(got, ".pdf") {
+		t.Errorf("SafeFilename(long) len=%d got=%q", len(got), got)
+	}
+}

@@ -605,7 +605,13 @@ func (u *ui) searchBar(gtx layout.Context) layout.Dimensions {
 
 func (u *ui) updateView(gtx layout.Context) {
 	o := u.conv
+	if o == nil {
+		return
+	}
 	for {
+		if u.mode != modeView || u.conv != o {
+			return
+		}
 		ev, ok := gtx.Event(
 			key.Filter{Name: key.NameEscape},
 			key.Filter{Name: "Q"},

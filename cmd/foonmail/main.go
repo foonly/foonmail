@@ -148,6 +148,7 @@ func newUI(db *cache.DB, log *slog.Logger) *ui {
 		viewPtr:     new(int),
 		mono:        font.Font{Typeface: withEmoji("monospace")},
 		results:     make(chan func(), 256),
+		done:        make(chan struct{}),
 		openURL:     xdgOpen,
 		downloads:   downloadDir,
 		marks:       map[string]bool{},
@@ -215,6 +216,7 @@ func (u *ui) follow(events <-chan rpc.Event) {
 }
 
 func run(w *app.Window, u *ui) error {
+	defer u.closeDone()
 	var ops op.Ops
 	focused := false
 	stall := &stallWatch{limit: 2 * time.Second, log: u.log}

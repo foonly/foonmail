@@ -131,13 +131,34 @@ func Render(raw []byte, opts Options) (*Message, error) {
 		switch {
 		case p.body && p.mediaType == "text/plain" && !m.HasPlain:
 			m.HasPlain = true
-			plain = string(p.data)
+			data, warn, rerr := readPart(p.r, maxBodyBytes)
+			if rerr != nil {
+				return fmt.Errorf("reading %s part: %w", p.mediaType, rerr)
+			}
+			if warn != "" {
+				p.warning = warn
+			}
+			plain = string(data)
 			plainFormat, plainDelSp = p.params["format"], p.params["delsp"]
 		case p.body && p.mediaType == "text/html" && !m.HasHTML:
 			m.HasHTML = true
-			html = string(p.data)
+			data, warn, rerr := readPart(p.r, maxBodyBytes)
+			if rerr != nil {
+				return fmt.Errorf("reading %s part: %w", p.mediaType, rerr)
+			}
+			if warn != "" {
+				p.warning = warn
+			}
+			html = string(data)
 		default:
-			m.Attachments = append(m.Attachments, p.attachment(len(m.Attachments)))
+			size, warn, rerr := countPart(p.r)
+			if rerr != nil {
+				return fmt.Errorf("reading %s part: %w", p.mediaType, rerr)
+			}
+			if warn != "" {
+				p.warning = warn
+			}
+			m.Attachments = append(m.Attachments, p.attachment(len(m.Attachments), size))
 		}
 		if p.warning != "" {
 			m.Warnings = append(m.Warnings, p.warning)
@@ -269,6 +290,12 @@ func addresses(h *mail.Header, key string) []Address {
 	return out
 }
 
+const (
+	maxParts     = 512
+	maxBodyBytes = 10 << 20
+	maxFilename  = 200
+)
+
 // part is one leaf of the MIME tree.
 type part struct {
 	body        bool // a candidate for the message body (inline text/plain or text/html)
@@ -277,24 +304,49 @@ type part struct {
 	filename    string
 	contentID   string
 	disposition string
-	data        []byte
+	r           io.Reader
 	warning     string
 }
 
-func (p part) attachment(index int) Attachment {
+func (p part) attachment(index, size int) Attachment {
 	return Attachment{
 		Index:       index,
 		Filename:    p.filename,
 		ContentType: p.mediaType,
 		ContentID:   p.contentID,
-		Size:        len(p.data),
+		Size:        size,
 		Inline:      p.disposition == "inline" || (p.disposition == "" && p.contentID != ""),
 	}
 }
 
+func readPart(r io.Reader, limit int64) ([]byte, string, error) {
+	if limit > 0 {
+		r = io.LimitReader(r, limit)
+	}
+	data, err := io.ReadAll(r)
+	if err != nil {
+		if message.IsUnknownCharset(err) || message.IsUnknownEncoding(err) {
+			return data, err.Error(), nil
+		}
+		return nil, "", err
+	}
+	return data, "", nil
+}
+
+func countPart(r io.Reader) (int, string, error) {
+	n, err := io.Copy(io.Discard, r)
+	if err != nil {
+		if message.IsUnknownCharset(err) || message.IsUnknownEncoding(err) {
+			return int(n), err.Error(), nil
+		}
+		return 0, "", err
+	}
+	return int(n), "", nil
+}
+
 // walkParts calls f for every leaf part, in order.
 func walkParts(r *mail.Reader, f func(part) error) error {
-	for {
+	for count := 0; count < maxParts; count++ {
 		mp, err := r.NextPart()
 		if errors.Is(err, io.EOF) {
 			return nil
@@ -308,6 +360,7 @@ func walkParts(r *mail.Reader, f func(part) error) error {
 		}
 		var p part
 		p.warning = warning
+		p.r = mp.Body
 		switch h := mp.Header.(type) {
 		case *mail.InlineHeader:
 			p.mediaType, p.params, _ = h.ContentType()
@@ -329,16 +382,11 @@ func walkParts(r *mail.Reader, f func(part) error) error {
 			}
 		}
 		p.mediaType = strings.ToLower(p.mediaType)
-		if p.data, err = io.ReadAll(mp.Body); err != nil {
-			if !message.IsUnknownCharset(err) && !message.IsUnknownEncoding(err) {
-				return fmt.Errorf("reading %s part: %w", p.mediaType, err)
-			}
-			p.warning = err.Error()
-		}
 		if err := f(p); err != nil {
 			return err
 		}
 	}
+	return nil
 }
 
 // AttachmentData returns the decoded content of attachment index, as listed
@@ -361,7 +409,11 @@ func AttachmentData(raw []byte, index int) ([]byte, error) {
 			htmlSeen = true
 		default:
 			if n == index {
-				found = p.data
+				data, _, rerr := readPart(p.r, 0)
+				if rerr != nil {
+					return fmt.Errorf("reading %s part: %w", p.mediaType, rerr)
+				}
+				found = data
 				return errFound
 			}
 			n++
@@ -379,7 +431,7 @@ func AttachmentData(raw []byte, index int) ([]byte, error) {
 
 // SafeFilename turns a filename chosen by the sender into one that is safe
 // to create in a directory: no path, no control or format characters, no
-// leading or trailing dots.
+// leading or trailing dots, bounded to maxFilename bytes.
 func SafeFilename(name string) string {
 	name = strings.ReplaceAll(name, `\`, "/")
 	name = filepath.Base(name)
@@ -392,6 +444,25 @@ func SafeFilename(name string) string {
 	name = strings.Trim(name, ". \t")
 	if name == "" {
 		return "attachment"
+	}
+	if len(name) > maxFilename {
+		ext := filepath.Ext(name)
+		if len(ext) >= maxFilename {
+			ext = ""
+		}
+		stem := strings.TrimSuffix(name, ext)
+		limit := maxFilename - len(ext)
+		var b strings.Builder
+		for _, r := range stem {
+			if b.Len()+len(string(r)) > limit {
+				break
+			}
+			b.WriteRune(r)
+		}
+		name = strings.TrimRight(b.String(), ". \t") + ext
+		if name == "" || name == ext {
+			return "attachment" + ext
+		}
 	}
 	return name
 }

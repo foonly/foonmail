@@ -136,7 +136,9 @@ func dialSMTP(ctx context.Context, s config.Server) (*smtp.Client, error) {
 		if err != nil {
 			return nil, err
 		}
+		stop := context.AfterFunc(ctx, func() { conn.Close() })
 		c, err := smtp.NewClientStartTLS(conn, tlsConf)
+		stop()
 		if err != nil {
 			conn.Close()
 		}

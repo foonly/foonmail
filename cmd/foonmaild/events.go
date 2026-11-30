@@ -165,12 +165,16 @@ func (h *hub) status(ctx context.Context) ([]rpc.AccountStatus, error) {
 	reply := make(chan []rpc.AccountStatus, 1)
 	select {
 	case h.statusReq <- reply:
+	case <-h.done:
+		return nil, context.Canceled
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 	select {
 	case st := <-reply:
 		return st, nil
+	case <-h.done:
+		return nil, context.Canceled
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}

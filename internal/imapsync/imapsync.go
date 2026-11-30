@@ -18,6 +18,7 @@ package imapsync
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -219,7 +220,10 @@ func (s *Syncer) notify(e Event) {
 }
 
 // connect dials and logs in.
-func (s *Syncer) connect(handler *imapclient.UnilateralDataHandler) (*imapclient.Client, error) {
+func (s *Syncer) connect(ctx context.Context, handler *imapclient.UnilateralDataHandler) (*imapclient.Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	opts := &imapclient.Options{
 		Dialer:                &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second},
 		UnilateralDataHandler: handler,
@@ -229,15 +233,19 @@ func (s *Syncer) connect(handler *imapclient.UnilateralDataHandler) (*imapclient
 	if err != nil {
 		return nil, fmt.Errorf("password: %w", err)
 	}
-	dial := s.opts.Dial
-	if dial == nil {
-		dial = dialServer
+	var c *imapclient.Client
+	if s.opts.Dial != nil {
+		c, err = s.opts.Dial(s.acct.IMAP, opts)
+	} else {
+		c, err = dialServer(ctx, s.acct.IMAP, opts)
 	}
-	c, err := dial(s.acct.IMAP, opts)
 	if err != nil {
 		return nil, err
 	}
-	if err := do(c, "login", func() error { return c.Login(s.acct.IMAP.Username, pass).Wait() }); err != nil {
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	err = do(c, "login", func() error { return c.Login(s.acct.IMAP.Username, pass).Wait() })
+	stop()
+	if err != nil {
 		c.Close()
 		return nil, err
 	}
@@ -267,11 +275,29 @@ func closeOnCancel(ctx context.Context, c *imapclient.Client) (stop func()) {
 	}
 }
 
-func dialServer(srv config.Server, opts *imapclient.Options) (*imapclient.Client, error) {
-	if srv.Security == config.SecurityStartTLS {
-		return imapclient.DialStartTLS(srv.Address(), opts)
+func dialServer(ctx context.Context, srv config.Server, opts *imapclient.Options) (*imapclient.Client, error) {
+	rawConn, err := opts.Dialer.DialContext(ctx, "tcp", srv.Address())
+	if err != nil {
+		return nil, err
 	}
-	return imapclient.DialTLS(srv.Address(), opts)
+	tlsConf := &tls.Config{ServerName: srv.Host}
+	if srv.Security == config.SecurityStartTLS {
+		stop := context.AfterFunc(ctx, func() { rawConn.Close() })
+		opts.TLSConfig = tlsConf
+		c, err := imapclient.NewStartTLS(rawConn, opts)
+		stop()
+		if err != nil {
+			rawConn.Close()
+			return nil, err
+		}
+		return c, nil
+	}
+	tlsConn := tls.Client(rawConn, tlsConf)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		rawConn.Close()
+		return nil, err
+	}
+	return imapclient.New(tlsConn, opts), nil
 }
 
 // do runs an IMAP command and gives up after commandTimeout, closing the
@@ -287,6 +313,11 @@ func do(c *imapclient.Client, what string, f func() error) error {
 // without this, cleanup after a dropped connection (UNSELECT, ending IDLE,
 // LOGOUT) would wait out the timeout each.
 func doWithin(c *imapclient.Client, what string, timeout time.Duration, f func() error) error {
+	select {
+	case <-c.Closed():
+		return fmt.Errorf("%s: %w", what, errConnClosed)
+	default:
+	}
 	done := make(chan error, 1)
 	go func() { done <- f() }()
 	t := time.NewTimer(timeout)

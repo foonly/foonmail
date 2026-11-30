@@ -142,6 +142,7 @@ func (u *ui) replyTo(e cache.Entry, rendered *render.Message, kind replyKind) {
 		return
 	}
 	u.notice = "Loading the message…"
+	accountID := u.accountID
 	go func() {
 		raw, err := u.loadRaw(e.Summary)
 		var r *render.Message
@@ -149,6 +150,9 @@ func (u *ui) replyTo(e cache.Entry, rendered *render.Message, kind replyKind) {
 			r, err = render.Render(raw, render.Options{})
 		}
 		u.post(func() {
+			if u.mode == modeCompose || u.accountID != accountID {
+				return
+			}
 			if err != nil {
 				u.notice = "Couldn't load the message: " + err.Error()
 				return
@@ -557,6 +561,7 @@ func (u *ui) saveDraft() {
 // continueDraft opens a stored draft in compose.
 func (u *ui) continueDraft(e cache.Entry) {
 	u.notice = "Opening the draft…"
+	accountID := u.accountID
 	go func() {
 		raw, err := u.loadRaw(e.Summary)
 		var d *compose.Draft
@@ -564,6 +569,9 @@ func (u *ui) continueDraft(e cache.Entry) {
 			d, err = compose.FromMessage(raw)
 		}
 		u.post(func() {
+			if u.mode == modeCompose || u.accountID != accountID {
+				return
+			}
 			if err != nil {
 				u.notice = "Couldn't open the draft: " + err.Error()
 				return

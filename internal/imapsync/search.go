@@ -104,7 +104,7 @@ func (s *Syncer) Search(ctx context.Context, words []string, report func(SearchE
 				return ctx.Err()
 			}
 			if c == nil {
-				if c, err = s.connect(nil); err != nil {
+				if c, err = s.connect(ctx, nil); err != nil {
 					c = nil
 					return fmt.Errorf("%w: %v", ErrOffline, err)
 				}
@@ -220,6 +220,11 @@ func (s *Syncer) searchFolder(ctx context.Context, c *imapclient.Client, f cache
 	}
 	slices.Sort(uids)
 
+	// Re-read the folder's sync state from the cache so pass 2 sees any
+	// UIDVALIDITY or modseq updates made by pass 1 or folderSession.
+	if fresh, err := s.db.FolderByID(ctx, f.ID); err == nil {
+		f = fresh
+	}
 	// The cache's copy must belong to the same UIDVALIDITY.
 	switch {
 	case f.UIDValidity == 0:

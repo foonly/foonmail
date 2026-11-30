@@ -369,13 +369,21 @@ func (d *DB) AddMessages(ctx context.Context, folderID int64, msgs []NewMessage)
 			return fmt.Errorf("folder %d: %w", folderID, err)
 		}
 		for _, m := range msgs {
+			res, err := tx.ExecContext(ctx, `
+				UPDATE locations SET flags = ?, modseq = ? WHERE folder_id = ? AND uid = ?`,
+				joinFlags(m.Flags), m.ModSeq, folderID, m.UID)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				continue
+			}
 			id, err := findOrInsertMessage(ctx, tx, accountID, m)
 			if err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `
-				INSERT INTO locations (folder_id, uid, message_id, flags, modseq) VALUES (?, ?, ?, ?, ?)
-				ON CONFLICT (folder_id, uid) DO UPDATE SET flags = excluded.flags, modseq = excluded.modseq`,
+				INSERT INTO locations (folder_id, uid, message_id, flags, modseq) VALUES (?, ?, ?, ?, ?)`,
 				folderID, m.UID, id, joinFlags(m.Flags), m.ModSeq); err != nil {
 				return err
 			}

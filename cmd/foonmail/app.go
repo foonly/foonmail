@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -174,7 +175,9 @@ type ui struct {
 	focusWindow   func()             // brings the window forward; hyprctl on Hyprland
 	focusReq      event.Tag
 
-	results chan func()
+	results   chan func()
+	done      chan struct{}
+	closeOnce sync.Once
 
 	mono                       font.Font
 	muted, line, barBg, accent color.NRGBA
@@ -186,10 +189,22 @@ type ui struct {
 
 // post runs f on the UI goroutine and wakes the window.
 func (u *ui) post(f func()) {
-	u.results <- f
+	select {
+	case u.results <- f:
+	case <-u.done:
+		return
+	}
 	if w := u.w.Load(); w != nil {
 		w.Invalidate()
 	}
+}
+
+func (u *ui) closeDone() {
+	u.closeOnce.Do(func() {
+		if u.done != nil {
+			close(u.done)
+		}
+	})
 }
 
 func (u *ui) drain() {

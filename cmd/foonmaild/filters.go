@@ -57,11 +57,16 @@ func (f *sieveFilters) dial(account string) (*sieve.Client, error) {
 }
 
 func (f *sieveFilters) GetFilters(ctx context.Context, account string) (string, string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", err
+	}
 	c, err := f.dial(account)
 	if err != nil {
 		return "", "", err
 	}
 	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
 	list, err := c.ListScripts()
 	if err != nil {
 		return "", "", err
@@ -80,11 +85,16 @@ func (f *sieveFilters) GetFilters(ctx context.Context, account string) (string, 
 }
 
 func (f *sieveFilters) PutFilters(ctx context.Context, account, script string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	c, err := f.dial(account)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
+	stop := context.AfterFunc(ctx, func() { c.Close() })
+	defer stop()
 	if err := c.PutScript(sieve.ScriptName, script); err != nil {
 		return err
 	}
@@ -95,9 +105,9 @@ func (f *sieveFilters) PutFilters(ctx context.Context, account, script string) e
 // active script, if any.
 func (m methods) GetFilters(account string) (string, string, *dbus.Error) {
 	if m.s.filters == nil {
-		return "", "", dbusError(errNoFilters)
+		return "", "", filterError(errNoFilters)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	ctx, cancel := context.WithTimeout(m.s.baseCtx(), callTimeout)
 	defer cancel()
 	script, other, err := m.s.filters.GetFilters(ctx, account)
 	return script, other, filterError(err)
@@ -106,9 +116,9 @@ func (m methods) GetFilters(account string) (string, string, *dbus.Error) {
 // PutFilters stores an account's filter script and activates it.
 func (m methods) PutFilters(account, script string) *dbus.Error {
 	if m.s.filters == nil {
-		return dbusError(errNoFilters)
+		return filterError(errNoFilters)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	ctx, cancel := context.WithTimeout(m.s.baseCtx(), callTimeout)
 	defer cancel()
 	err := m.s.filters.PutFilters(ctx, account, script)
 	if err == nil {
