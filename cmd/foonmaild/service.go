@@ -37,6 +37,7 @@ type backend interface {
 
 // service exports rpc.Interface on the session bus.
 type service struct {
+	ctx      context.Context // daemon lifecycle context; nil defaults to context.Background()
 	conn     *dbus.Conn
 	db       *cache.DB
 	backends map[int64]backend // by cache account id
@@ -50,6 +51,18 @@ type service struct {
 
 	searches searches
 	filters  filterStore // nil: no filters, as in tests that don't need them
+}
+
+func (s *service) baseCtx() context.Context {
+	if s.ctx != nil {
+		return s.ctx
+	}
+	return context.Background()
+}
+
+// close cancels any running server searches and waits for them to exit.
+func (s *service) close() {
+	s.searches.stopAll()
 }
 
 // exportService puts the daemon's interface on conn and claims rpc.BusName.

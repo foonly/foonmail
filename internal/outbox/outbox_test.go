@@ -516,3 +516,33 @@ func TestBackoff(t *testing.T) {
 		t.Errorf("backoff(20) = %s", backoff(20))
 	}
 }
+
+func TestResolveResetsAttempts(t *testing.T) {
+	e := newEnv(t, 0)
+	id := e.submit(msg)
+	// Simulate an item that exhausted maxAttempts and reached Failed.
+	if _, err := e.ob.store.db.Exec(`UPDATE outbox SET state = ?, attempts = ? WHERE id = ?`, Failed, maxAttempts, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ob.Resolve(context.Background(), id, true); err != nil {
+		t.Fatal(err)
+	}
+	it, err := e.ob.store.get(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if it.State != Waiting || it.Attempts != 0 {
+		t.Errorf("after Resolve(resend=true): state=%s attempts=%d, want waiting/0", it.State, it.Attempts)
+	}
+}
+
+func TestRecordOutcomeSurvivesCancelledCtx(t *testing.T) {
+	e := newEnv(t, 0)
+	id := e.submit(msg)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	e.ob.recordOutcome(ctx, id, Sent, time.Now(), "", true)
+	if got := e.state(id); got != Sent {
+		t.Errorf("state = %s, want %s", got, Sent)
+	}
+}

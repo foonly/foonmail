@@ -65,8 +65,8 @@ func (m guiMethods) ShowMessage(folderID int64, uid uint32) *dbus.Error {
 // lets a window ask but not take focus, and Gio's raise does nothing there,
 // so on Hyprland the compositor is asked directly.
 func (u *ui) raise() {
-	if u.w != nil {
-		u.w.Perform(system.ActionRaise)
+	if w := u.w.Load(); w != nil {
+		w.Perform(system.ActionRaise)
 	}
 	if u.focusWindow != nil {
 		u.focusWindow()

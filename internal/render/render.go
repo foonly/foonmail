@@ -236,7 +236,8 @@ func cleanEntities(plain string) string {
 }
 
 func (m *Message) readHeader(h *mail.Header) {
-	m.Subject, _ = h.Subject()
+	subj, _ := h.Subject()
+	m.Subject = sanitizeHeaderLine(subj)
 	m.Date, _ = h.Date()
 	m.From = addresses(h, "From")
 	m.To = addresses(h, "To")
@@ -244,7 +245,7 @@ func (m *Message) readHeader(h *mail.Header) {
 	m.ReplyTo = addresses(h, "Reply-To")
 	m.Bcc = addresses(h, "Bcc")
 	if ids := msgIDPattern.FindAllStringSubmatch(headerText(h, "In-Reply-To"), 1); len(ids) > 0 {
-		m.InReplyTo = ids[0][1]
+		m.InReplyTo = sanitizeMsgID(ids[0][1])
 	}
 	m.MessageID, m.References = messageIDs(h)
 }
@@ -254,7 +255,7 @@ func addresses(h *mail.Header, key string) []Address {
 	if err != nil {
 		// Malformed lists are common enough; show the raw value rather than nothing.
 		if raw, _ := h.Text(key); raw != "" {
-			return []Address{{Addr: raw}}
+			return []Address{{Addr: sanitizeHeaderLine(raw)}}
 		}
 		return nil
 	}
@@ -263,7 +264,7 @@ func addresses(h *mail.Header, key string) []Address {
 		// Senders often put an encoded word in quotes ("=?UTF-8?Q?…?="),
 		// which the parser leaves alone as the standard says; decode it
 		// as other mail programs do.
-		out[i] = Address{Name: hdr.Decode(a.Name), Addr: a.Address}
+		out[i] = Address{Name: sanitizeHeaderLine(hdr.Decode(a.Name)), Addr: sanitizeHeaderLine(a.Address)}
 	}
 	return out
 }
@@ -377,17 +378,18 @@ func AttachmentData(raw []byte, index int) ([]byte, error) {
 }
 
 // SafeFilename turns a filename chosen by the sender into one that is safe
-// to create in a directory: no path, no control characters, no leading dot.
+// to create in a directory: no path, no control or format characters, no
+// leading or trailing dots.
 func SafeFilename(name string) string {
 	name = strings.ReplaceAll(name, `\`, "/")
 	name = filepath.Base(name)
 	name = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || r == '/' {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '/' {
 			return -1
 		}
 		return r
 	}, name)
-	name = strings.TrimLeft(strings.TrimSpace(name), ".")
+	name = strings.Trim(name, ". \t")
 	if name == "" {
 		return "attachment"
 	}
@@ -431,16 +433,58 @@ func messageIDs(h *mail.Header) (id string, refs []string) {
 	id, err := h.MessageID()
 	if err != nil || id == "" {
 		raw, _ := h.Text("Message-Id")
-		id = strings.Trim(strings.TrimSpace(raw), "<>")
+		if m := msgIDPattern.FindStringSubmatch(raw); len(m) > 0 {
+			id = sanitizeMsgID(m[1])
+		} else {
+			id = sanitizeMsgID(raw)
+		}
+	} else {
+		id = sanitizeMsgID(id)
 	}
-	refs, err = h.MsgIDList("References")
+	rawRefs, err := h.MsgIDList("References")
 	if err != nil {
 		raw, _ := h.Text("References")
 		for _, m := range msgIDPattern.FindAllStringSubmatch(raw, -1) {
-			refs = append(refs, m[1])
+			if clean := sanitizeMsgID(m[1]); clean != "" {
+				refs = append(refs, clean)
+			}
+		}
+	} else {
+		for _, r := range rawRefs {
+			if clean := sanitizeMsgID(r); clean != "" {
+				refs = append(refs, clean)
+			}
 		}
 	}
 	return id, refs
+}
+
+// sanitizeMsgID strips outer angle brackets and rejects any message ID
+// containing whitespace, control characters, or embedded angle brackets.
+func sanitizeMsgID(s string) string {
+	s = strings.Trim(strings.TrimSpace(s), "<>")
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || r == '<' || r == '>' {
+			return ""
+		}
+	}
+	return s
+}
+
+// sanitizeHeaderLine collapses CR/LF into spaces and strips control characters
+// so decoded single-line headers (Subject, display names) cannot break out of
+// header lines in downstream formats like the external editor file.
+func sanitizeHeaderLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' {
+			return ' '
+		}
+		if unicode.IsControl(r) && r != '\t' {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 func headerText(h *mail.Header, key string) string {

@@ -373,3 +373,21 @@ func TestQuotedEncodedName(t *testing.T) {
 		t.Errorf("To = %+v", m.To)
 	}
 }
+
+func TestHeaderInjectionSanitized(t *testing.T) {
+	m := mustRender(t, raw([]string{
+		`From: "=?UTF-8?Q?Evil=0AAttach:=20/etc/passwd?=" <evil@example.com>`,
+		`Subject: =?UTF-8?Q?Hi=0DBcc:=20spy@example.com?=`,
+		`Message-Id: =?UTF-8?Q?foo=0D=0ABcc:=20spy@example.com?=`,
+		`Content-Type: text/plain`,
+	}, "Hello"), Options{})
+	if m.MessageID != "" {
+		t.Errorf("crafted Message-Id should be rejected, got %q", m.MessageID)
+	}
+	if strings.ContainsAny(m.Subject, "\r\n") {
+		t.Errorf("Subject contains newline: %q", m.Subject)
+	}
+	if len(m.From) != 1 || strings.ContainsAny(m.From[0].Name, "\r\n") {
+		t.Errorf("From name contains newline: %+v", m.From)
+	}
+}

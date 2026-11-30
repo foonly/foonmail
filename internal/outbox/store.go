@@ -178,6 +178,22 @@ func (s *store) setOutcome(ctx context.Context, id int64, to State, next time.Ti
 	return err
 }
 
+// resolve atomically transitions an Uncertain or Failed item to to, updating
+// send_after, clearing last_error, and optionally resetting attempts.
+func (s *store) resolve(ctx context.Context, id int64, to State, next time.Time, resetAttempts bool) (bool, error) {
+	q := `UPDATE outbox SET state = ?, send_after = ?, last_error = '', updated_at = ?`
+	if resetAttempts {
+		q += `, attempts = 0`
+	}
+	q += ` WHERE id = ? AND state IN (?, ?)`
+	res, err := s.db.ExecContext(ctx, q, to, ms(next), ms(time.Now()), id, Uncertain, Failed)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 const itemColumns = `id, account, state, send_after, mail_from, rcpts, wire, stored, message_id, subject, summary, attempts, last_error, created_at`
 
 func scanItem(row interface{ Scan(...any) error }) (Item, error) {

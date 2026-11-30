@@ -100,11 +100,17 @@ func build(d *Draft, strict bool) ([]byte, error) {
 	}
 	header("Subject", mime.QEncoding.Encode("utf-8", d.Subject))
 	if d.InReplyTo != "" {
+		if !validMsgID(d.InReplyTo) {
+			return nil, errors.New("In-Reply-To: invalid message ID")
+		}
 		header("In-Reply-To", "<"+d.InReplyTo+">")
 	}
 	if len(d.References) > 0 {
 		refs := make([]string, len(d.References))
 		for i, r := range d.References {
+			if !validMsgID(r) {
+				return nil, errors.New("References: invalid message ID")
+			}
 			refs[i] = "<" + r + ">"
 		}
 		header("References", strings.Join(refs, "\r\n "))
@@ -285,3 +291,17 @@ func tidyList(s string) string {
 }
 
 func oneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// validMsgID reports whether s is safe to place inside <...> in an
+// In-Reply-To or References header without risking header injection.
+func validMsgID(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r <= 0x20 || r == 0x7f || r == '<' || r == '>' {
+			return false
+		}
+	}
+	return true
+}

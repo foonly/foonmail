@@ -33,16 +33,16 @@ const help = "# Lines starting with # are ignored up to the first blank line.\n"
 func EditorFile(d *Draft) []byte {
 	var b bytes.Buffer
 	b.WriteString(help)
-	fmt.Fprintf(&b, "From: %s\n", d.From)
-	fmt.Fprintf(&b, "To: %s\n", d.To)
-	fmt.Fprintf(&b, "Cc: %s\n", d.Cc)
-	fmt.Fprintf(&b, "Bcc: %s\n", d.Bcc)
-	fmt.Fprintf(&b, "Subject: %s\n", d.Subject)
+	fmt.Fprintf(&b, "From: %s\n", singleLine(d.From))
+	fmt.Fprintf(&b, "To: %s\n", singleLine(d.To))
+	fmt.Fprintf(&b, "Cc: %s\n", singleLine(d.Cc))
+	fmt.Fprintf(&b, "Bcc: %s\n", singleLine(d.Bcc))
+	fmt.Fprintf(&b, "Subject: %s\n", singleLine(d.Subject))
 	for _, a := range d.Attachments {
 		if a.Path != "" {
-			fmt.Fprintf(&b, "Attach: %s\n", a.Path)
+			fmt.Fprintf(&b, "Attach: %s\n", singleLine(a.Path))
 		} else {
-			fmt.Fprintf(&b, "Attach: %s%s\n", forwardedPrefix, a.Name)
+			fmt.Fprintf(&b, "Attach: %s%s\n", forwardedPrefix, singleLine(a.Name))
 		}
 	}
 	b.WriteString("\n")
@@ -51,6 +51,22 @@ func EditorFile(d *Draft) []byte {
 		b.WriteString("\n")
 	}
 	return b.Bytes()
+}
+
+// singleLine removes line breaks and control characters so untrusted header
+// values cannot inject extra pseudo-headers (e.g. Attach:, Bcc:) into the
+// editor file.
+func singleLine(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", " ")
+	return strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' {
+			return ' '
+		}
+		if r < 0x20 && r != '\t' || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
 }
 
 // ParseEditorFile reads an edited file back into a copy of d (which keeps

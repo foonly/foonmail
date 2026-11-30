@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/emersion/go-imap/v2"
@@ -45,16 +46,31 @@ func (l *live) lastUID() uint32 {
 
 func (s *Syncer) inboxSession(ctx context.Context, wake <-chan struct{}) error {
 	events := make(chan serverEvent, 1024)
+	overflow := make(chan struct{}, 1)
+	var liveReady atomic.Bool
+	push := func(ev serverEvent) {
+		if !liveReady.Load() {
+			return
+		}
+		select {
+		case events <- ev:
+		default:
+			select {
+			case overflow <- struct{}{}:
+			default:
+			}
+		}
+	}
 	c, err := s.connect(&imapclient.UnilateralDataHandler{
-		Expunge: func(seq uint32) { events <- serverEvent{kind: evExpunge, n: seq} },
+		Expunge: func(seq uint32) { push(serverEvent{kind: evExpunge, n: seq}) },
 		Mailbox: func(d *imapclient.UnilateralDataMailbox) {
 			if d.NumMessages != nil {
-				events <- serverEvent{kind: evExists, n: *d.NumMessages}
+				push(serverEvent{kind: evExists, n: *d.NumMessages})
 			}
 		},
 		Fetch: func(m *imapclient.FetchMessageData) {
 			if buf, err := m.Collect(); err == nil {
-				events <- serverEvent{kind: evFetch, fetch: buf}
+				push(serverEvent{kind: evFetch, fetch: buf})
 			}
 		},
 	})
@@ -79,6 +95,7 @@ func (s *Syncer) inboxSession(ctx context.Context, wake <-chan struct{}) error {
 	if err != nil {
 		return err
 	}
+	liveReady.Store(true)
 	s.log.Info("INBOX synced", "messages", len(res.uids), "new", len(res.added), "gone", len(res.removed),
 		"flag_changes", res.flagChanges, "ms", since(start), "method", res.method)
 	s.notifyNew(res.added)
@@ -91,14 +108,19 @@ func (s *Syncer) inboxSession(ctx context.Context, wake <-chan struct{}) error {
 
 	l := &live{folder: folder, uids: res.uids, modseq: sel.HighestModSeq}
 	l.folder.UIDValidity = sel.UIDValidity
-	return s.idleLoop(ctx, c, wake, events, l, condstore)
+	return s.idleLoop(ctx, c, wake, events, overflow, l, condstore)
 }
 
 func (s *Syncer) idleLoop(ctx context.Context, c *imapclient.Client, wake <-chan struct{},
-	events chan serverEvent, l *live, condstore bool) error {
+	events chan serverEvent, overflow <-chan struct{}, l *live, condstore bool) error {
 	check := time.NewTicker(s.opts.CheckInterval)
 	defer check.Stop()
 	for {
+		select {
+		case <-overflow:
+			return errors.New("unilateral event buffer overflow")
+		default:
+		}
 		var idle *imapclient.IdleCommand
 		if err := do(c, "idle", func() (err error) {
 			idle, err = c.Idle()
@@ -119,6 +141,9 @@ func (s *Syncer) idleLoop(ctx context.Context, c *imapclient.Client, wake <-chan
 	wait:
 		for {
 			select {
+			case <-overflow:
+				_ = stopIdle()
+				return errors.New("unilateral event buffer overflow")
 			case ev := <-events:
 				batch = append(batch, ev)
 				break wait
@@ -146,6 +171,11 @@ func (s *Syncer) idleLoop(ctx context.Context, c *imapclient.Client, wake <-chan
 		for {
 			if err := do(c, "noop", func() error { return c.Noop().Wait() }); err != nil {
 				return err
+			}
+			select {
+			case <-overflow:
+				return errors.New("unilateral event buffer overflow")
+			default:
 			}
 			for len(events) > 0 {
 				batch = append(batch, <-events)

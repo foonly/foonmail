@@ -21,12 +21,13 @@ type searches struct {
 	mu      sync.Mutex
 	next    int64
 	running map[int64]context.CancelFunc
+	wg      sync.WaitGroup
 }
 
-func (ss *searches) start() (int64, context.Context) {
+func (ss *searches) start(parent context.Context) (int64, context.Context) {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), searchTimeout)
+	ctx, cancel := context.WithTimeout(parent, searchTimeout)
 	ss.next++
 	if ss.running == nil {
 		ss.running = map[int64]context.CancelFunc{}
@@ -45,11 +46,25 @@ func (ss *searches) stop(id int64) {
 	}
 }
 
+func (ss *searches) stopAll() {
+	ss.mu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(ss.running))
+	for id, cancel := range ss.running {
+		cancels = append(cancels, cancel)
+		delete(ss.running, id)
+	}
+	ss.mu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	ss.wg.Wait()
+}
+
 // SearchServer starts a server search of an account for messages with
 // every one of words and returns its id at once. SearchProgress, SearchFound
 // and SearchSkipped signals follow, then one SearchDone.
 func (m methods) SearchServer(account string, words []string) (int64, *dbus.Error) {
-	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	ctx, cancel := context.WithTimeout(m.s.baseCtx(), callTimeout)
 	defer cancel()
 	accountID, err := m.s.db.AccountID(ctx, account)
 	if err != nil {
@@ -59,9 +74,11 @@ func (m methods) SearchServer(account string, words []string) (int64, *dbus.Erro
 	if b == nil {
 		return 0, dbusError(fmt.Errorf("account %s isn't configured: %w", account, imapsync.ErrNotFound))
 	}
-	id, sctx := m.s.searches.start()
+	id, sctx := m.s.searches.start(m.s.baseCtx())
 	m.s.log.Info("server search", "account", account, "id", id, "words", len(words))
+	m.s.searches.wg.Add(1)
 	go func() {
+		defer m.s.searches.wg.Done()
 		defer m.s.searches.stop(id)
 		started := time.Now()
 		n := 0

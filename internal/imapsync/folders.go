@@ -129,6 +129,14 @@ func (s *Syncer) prefetchStep(ctx context.Context, c *imapclient.Client, condsto
 		return false, err
 	}
 	defer do(c, "unselect", func() error { return c.Unselect().Wait() })
+	if inbox.UIDValidity != 0 && inbox.UIDValidity != sel.UIDValidity {
+		res, err := s.syncSelected(ctx, c, inbox, sel, condstore)
+		if err != nil {
+			return false, err
+		}
+		s.notifyFolder(inbox.ID, res)
+		return false, nil
+	}
 	if err := s.fetchBodies(ctx, c, inbox, sel, step, condstore); err != nil {
 		return false, err
 	}

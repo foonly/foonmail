@@ -152,6 +152,15 @@ func (s *Syncer) handleRequest(ctx context.Context, c *imapclient.Client, req re
 	}
 	defer do(c, "unselect", func() error { return c.Unselect().Wait() })
 
+	if req.kind != reqSync && f.UIDValidity != 0 && f.UIDValidity != sel.UIDValidity {
+		res, err := s.syncSelected(ctx, c, f, sel, condstore)
+		if err != nil {
+			return reqResult{err: err}
+		}
+		s.notifyFolder(f.ID, res)
+		return reqResult{err: fmt.Errorf("folder %s UIDVALIDITY changed: %w", f.Name, ErrNotFound)}
+	}
+
 	switch req.kind {
 	case reqSync:
 		res, err := s.syncSelected(ctx, c, f, sel, condstore)

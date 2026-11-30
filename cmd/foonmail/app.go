@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"gioui.org/app"
@@ -107,7 +108,7 @@ func (o *openConv) links() []render.Link {
 }
 
 type ui struct {
-	w      *app.Window
+	w      atomic.Pointer[app.Window]
 	th     *material.Theme
 	db     *cache.DB
 	daemon daemon
@@ -186,8 +187,8 @@ type ui struct {
 // post runs f on the UI goroutine and wakes the window.
 func (u *ui) post(f func()) {
 	u.results <- f
-	if u.w != nil {
-		u.w.Invalidate()
+	if w := u.w.Load(); w != nil {
+		w.Invalidate()
 	}
 }
 
@@ -396,7 +397,8 @@ func (u *ui) openAt(folderID int64, uid uint32) {
 	o.list.Position.First, o.cur = target, target
 	u.conv, u.mode = o, modeView
 
-	toMark := c.folderUIDs(u.folder.ID, true)
+	markFolder := u.folder.ID
+	toMark := c.folderUIDs(markFolder, true)
 	parts := slices.Clone(o.parts) // rebuilt messages are inserted into o.parts meanwhile
 	known := slices.Concat(c.members, c.copies)
 	go func() {
@@ -420,7 +422,7 @@ func (u *ui) openAt(folderID int64, uid uint32) {
 			})
 		}
 		if anyShown && len(toMark) > 0 {
-			u.post(func() { u.setSeen(toMark, true) })
+			u.post(func() { u.setFlagOnFolder(markFolder, toMark, `\Seen`, true) })
 		}
 	}()
 }
@@ -497,6 +499,10 @@ func (u *ui) setSeen(uids []uint32, seen bool) { u.setFlagOn(uids, `\Seen`, seen
 // once in the list, then on the server through the daemon, undoing the
 // change if that fails. It runs on the UI goroutine.
 func (u *ui) setFlagOn(uids []uint32, flag string, seen bool) {
+	u.setFlagOnFolder(u.folder.ID, uids, flag, seen)
+}
+
+func (u *ui) setFlagOnFolder(folder int64, uids []uint32, flag string, seen bool) {
 	if len(uids) == 0 {
 		return
 	}
@@ -504,7 +510,6 @@ func (u *ui) setFlagOn(uids []uint32, flag string, seen bool) {
 		u.notice = "foonmaild isn't running: can't change flags"
 		return
 	}
-	folder := u.folder.ID
 	apply := func(on bool) {
 		if u.folder.ID != folder {
 			return

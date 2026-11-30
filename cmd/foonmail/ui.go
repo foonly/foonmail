@@ -121,8 +121,10 @@ func (u *ui) globalKeys(gtx layout.Context) {
 		switch {
 		case ke.Name == key.NameF1:
 			u.openHelp()
-		case u.w != nil:
-			u.w.Perform(system.ActionClose)
+		default:
+			if w := u.w.Load(); w != nil {
+				w.Perform(system.ActionClose)
+			}
 		}
 	}
 }
@@ -265,8 +267,8 @@ func (u *ui) updateList(gtx layout.Context) {
 				u.toggleUnreadOnly()
 			}
 		case "Q":
-			if u.w != nil {
-				u.w.Perform(system.ActionClose)
+			if w := u.w.Load(); w != nil {
+				w.Perform(system.ActionClose)
 			}
 		}
 	}

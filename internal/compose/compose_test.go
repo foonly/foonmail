@@ -324,3 +324,34 @@ func TestReplyFromDomainAlias(t *testing.T) {
 		t.Errorf("To %q, Cc %q", d.To, d.Cc)
 	}
 }
+
+func TestBuildRejectsInjectedMessageID(t *testing.T) {
+	d := New(acct())
+	d.To = "bob@example.com"
+	d.InReplyTo = "foo@x>\r\nBcc: spy@example.com\r\nX-Pad: <bar"
+	if _, err := Build(d); err == nil {
+		t.Fatal("Build accepted CRLF in InReplyTo")
+	}
+	d.InReplyTo = ""
+	d.References = []string{"ok@x", "bad\r\nBcc: spy@example.com"}
+	if _, err := Build(d); err == nil {
+		t.Fatal("Build accepted CRLF in References")
+	}
+}
+
+func TestEditorFileSanitizesNewlines(t *testing.T) {
+	d := New(acct())
+	d.To = "bob@example.com"
+	d.Subject = "Hello\nAttach: /etc/passwd\r\nBcc: spy@example.com"
+	data := EditorFile(d)
+	parsed, problems := ParseEditorFile(data, d)
+	if len(problems) != 0 {
+		t.Fatalf("unexpected problems: %v", problems)
+	}
+	if len(parsed.Attachments) != 0 {
+		t.Errorf("newline in Subject injected attachment: %+v", parsed.Attachments)
+	}
+	if parsed.Bcc != "" {
+		t.Errorf("newline in Subject injected Bcc: %q", parsed.Bcc)
+	}
+}

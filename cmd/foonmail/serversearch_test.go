@@ -106,3 +106,18 @@ func TestServerSearchCancel(t *testing.T) {
 		t.Error("Esc didn't leave the results")
 	}
 }
+
+func TestServerSearchEarlySignals(t *testing.T) {
+	h := newHarness(t)
+	h.typeFilter("invoice")
+	h.u.startServerSearch()
+	// Deliver signals while s.id is still 0 (before SearchServer's RPC reply posts).
+	h.u.searchFound(rpc.SearchFound{Search: 7, FolderID: h.inbox.ID, UIDs: []uint32{1}})
+	h.u.searchDone(rpc.SearchDone{Search: 7})
+	h.eventually("replayed done", func() bool {
+		return h.u.server != nil && h.u.server.id == 7 && !h.u.server.running
+	})
+	if len(h.u.server.hits) != 1 {
+		t.Errorf("early SearchFound was dropped: hits = %v", h.u.server.hits)
+	}
+}

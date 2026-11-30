@@ -88,8 +88,6 @@ func run(configPath string, log *slog.Logger) error {
 	}
 
 	waker := &imapsync.Waker{}
-	go waker.Watch(ctx, log)
-	go watchNetwork(ctx, waker.Wake, log)
 
 	h, err := newHub(ctx, cfg, db, nil, nil, log)
 	if err != nil {
@@ -135,6 +133,7 @@ func run(configPath string, log *slog.Logger) error {
 		h.outbox = ob
 	}
 
+	var svc *service
 	// The session bus carries the tray, notifications and the GUI's
 	// interface. Without it the daemon still syncs.
 	if conn, err := dbus.ConnectSessionBus(); err != nil {
@@ -147,16 +146,29 @@ func run(configPath string, log *slog.Logger) error {
 		if ob != nil {
 			api = ob
 		}
-		svc, err := exportService(conn, db, backends, api, h, waker.Wake,
+		svc, err = exportService(conn, db, backends, api, h, waker.Wake,
 			&sieveFilters{cfg: cfg, password: passwords(cfg)}, log)
 		if err != nil {
 			return err
 		}
+		svc.ctx = ctx
 		h.signals = svc
 	}
-	go h.run(ctx)
-
 	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		waker.Watch(ctx, log)
+	}()
+	go func() {
+		defer wg.Done()
+		watchNetwork(ctx, waker.Wake, log)
+	}()
+	go func() {
+		defer wg.Done()
+		h.run(ctx)
+	}()
+
 	if ob != nil {
 		wg.Add(1)
 		go func() {
@@ -174,6 +186,9 @@ func run(configPath string, log *slog.Logger) error {
 	log.Info("foonmaild started", "version", version.String(), "accounts", len(cfg.Accounts), "cache", cfg.CacheDir)
 	<-ctx.Done()
 	log.Info("shutting down")
+	if svc != nil {
+		svc.close()
+	}
 	wg.Wait()
 	return nil
 }

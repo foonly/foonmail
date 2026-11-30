@@ -46,7 +46,7 @@ func (u *ui) attachment(o *openConv, save bool) {
 		a = atts[n-1]
 	}
 	name := attachmentName(a)
-	if !save && render.RiskyToOpen(a) {
+	if !save && (render.RiskyToOpen(a) || render.RiskyToOpen(render.Attachment{Filename: name, ContentType: a.ContentType})) {
 		u.notice = fmt.Sprintf("Not opening %s: it could run as a program or load remote content. w saves it.", name)
 		return
 	}
@@ -79,6 +79,9 @@ func (u *ui) writeAttachment(p *part, a render.Attachment, name string, save boo
 	data, err := render.AttachmentData(raw, a.Index)
 	if err != nil {
 		return "", err
+	}
+	if !save && render.RiskyContent(data) {
+		return "", errors.New("it could run as a program or load remote content (w saves it)")
 	}
 	if save {
 		return writeNew(u.downloads(), name, data)

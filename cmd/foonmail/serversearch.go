@@ -47,8 +47,9 @@ type serverSearch struct {
 
 	// opened is the result being read, in its own folder; "" while the
 	// results show.
-	opened string
-	names  map[int64]string // folder names, for the rows
+	opened  string
+	names   map[int64]string // folder names, for the rows
+	pending []any            // Search* events received before id was assigned
 }
 
 // showingResults says whether the list shows server search results.
@@ -102,9 +103,24 @@ func (u *ui) startServerSearch() {
 			if err != nil {
 				s.running = false
 				s.err = searchError(err)
+				s.pending = nil
 				return
 			}
 			s.id = id
+			pending := s.pending
+			s.pending = nil
+			for _, ev := range pending {
+				switch e := ev.(type) {
+				case rpc.SearchFound:
+					u.searchFound(e)
+				case rpc.SearchProgress:
+					u.searchProgress(e)
+				case rpc.SearchSkipped:
+					u.searchSkipped(e)
+				case rpc.SearchDone:
+					u.searchDone(e)
+				}
+			}
 		})
 	}()
 }
@@ -122,7 +138,14 @@ func searchError(err error) string {
 // searchFound adds a batch of results.
 func (u *ui) searchFound(ev rpc.SearchFound) {
 	s := u.server
-	if s == nil || ev.Search != s.id {
+	if s == nil {
+		return
+	}
+	if s.id == 0 {
+		s.pending = append(s.pending, ev)
+		return
+	}
+	if ev.Search != s.id {
 		return
 	}
 	for _, uid := range ev.UIDs {
@@ -142,7 +165,14 @@ func (u *ui) searchFound(ev rpc.SearchFound) {
 
 func (u *ui) searchProgress(ev rpc.SearchProgress) {
 	s := u.server
-	if s == nil || ev.Search != s.id {
+	if s == nil {
+		return
+	}
+	if s.id == 0 {
+		s.pending = append(s.pending, ev)
+		return
+	}
+	if ev.Search != s.id {
 		return
 	}
 	pass := "headers"
@@ -154,7 +184,14 @@ func (u *ui) searchProgress(ev rpc.SearchProgress) {
 
 func (u *ui) searchSkipped(ev rpc.SearchSkipped) {
 	s := u.server
-	if s == nil || ev.Search != s.id {
+	if s == nil {
+		return
+	}
+	if s.id == 0 {
+		s.pending = append(s.pending, ev)
+		return
+	}
+	if ev.Search != s.id {
 		return
 	}
 	pass := "headers"
@@ -166,7 +203,14 @@ func (u *ui) searchSkipped(ev rpc.SearchSkipped) {
 
 func (u *ui) searchDone(ev rpc.SearchDone) {
 	s := u.server
-	if s == nil || ev.Search != s.id {
+	if s == nil {
+		return
+	}
+	if s.id == 0 {
+		s.pending = append(s.pending, ev)
+		return
+	}
+	if ev.Search != s.id {
 		return
 	}
 	s.running = false
@@ -336,8 +380,8 @@ func (u *ui) resultKey(ke key.Event, page int) {
 	case key.NameEscape:
 		u.leaveServerSearch()
 	case "Q":
-		if u.w != nil {
-			u.w.Perform(system.ActionClose)
+		if w := u.w.Load(); w != nil {
+			w.Perform(system.ActionClose)
 		}
 	case key.NameTab:
 		u.notice = "Esc leaves the server search first"

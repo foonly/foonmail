@@ -176,7 +176,7 @@ func (o *Outbox) Resolve(ctx context.Context, id int64, resend bool) error {
 	if resend {
 		to = Waiting
 	}
-	ok, err := o.store.move(ctx, id, to, Uncertain, Failed)
+	ok, err := o.store.resolve(ctx, id, to, o.opts.Now(), resend)
 	if err != nil {
 		return err
 	}
@@ -185,9 +185,6 @@ func (o *Outbox) Resolve(ctx context.Context, id int64, resend bool) error {
 			return notFound(err)
 		}
 		return errors.New("only uncertain or failed messages can be resolved")
-	}
-	if err := o.store.setOutcome(ctx, id, to, o.opts.Now(), "", false); err != nil {
-		return err
 	}
 	o.poke()
 	return nil
@@ -259,10 +256,18 @@ func (o *Outbox) runDue(ctx context.Context) {
 	}
 }
 
+func (o *Outbox) recordOutcome(ctx context.Context, id int64, to State, next time.Time, errText string, countAttempt bool) {
+	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := o.store.setOutcome(saveCtx, id, to, next, errText, countAttempt); err != nil {
+		o.log.Error("recording outbox outcome", "id", id, "state", to, "err", err)
+	}
+}
+
 func (o *Outbox) send(ctx context.Context, it Item) {
 	acct := o.accounts[it.Account]
 	if acct == nil {
-		o.store.setOutcome(ctx, it.ID, Failed, it.SendAfter, "the account is no longer configured", false)
+		o.recordOutcome(ctx, it.ID, Failed, it.SendAfter, "the account is no longer configured", false)
 		return
 	}
 	// Claim it first, on disk: from here undo is refused, and a crash
@@ -275,25 +280,25 @@ func (o *Outbox) send(ctx context.Context, it Item) {
 	now := o.opts.Now()
 	switch {
 	case err == nil:
-		o.store.setOutcome(ctx, it.ID, Sent, now, "", true)
+		o.recordOutcome(ctx, it.ID, Sent, now, "", true)
 		o.log.Info("sent", "id", it.ID)
 		ev.Kind = SentOK
 		o.notify(ev)
 		it.State = Sent
 		o.copyToSent(ctx, it)
 	case errors.Is(err, ErrUncertain):
-		o.store.setOutcome(ctx, it.ID, Uncertain, now, err.Error(), true)
+		o.recordOutcome(ctx, it.ID, Uncertain, now, err.Error(), true)
 		o.log.Warn("may or may not have been sent", "id", it.ID, "err", err)
 		ev.Kind, ev.Err = UncertainSend, err
 		o.notify(ev)
 	case errors.Is(err, ErrPermanent) || it.Attempts+1 >= maxAttempts:
-		o.store.setOutcome(ctx, it.ID, Failed, now, err.Error(), true)
+		o.recordOutcome(ctx, it.ID, Failed, now, err.Error(), true)
 		o.log.Warn("send failed", "id", it.ID, "err", err)
 		ev.Kind, ev.Err = FailedSend, err
 		o.notify(ev)
 	default:
 		next := now.Add(backoff(it.Attempts + 1))
-		o.store.setOutcome(ctx, it.ID, Waiting, next, err.Error(), true)
+		o.recordOutcome(ctx, it.ID, Waiting, next, err.Error(), true)
 		o.log.Info("will retry", "id", it.ID, "at", next, "err", err)
 		ev.Kind, ev.Err = Retrying, err
 		o.notify(ev)
@@ -306,16 +311,16 @@ func (o *Outbox) send(ctx context.Context, it Item) {
 func (o *Outbox) copyToSent(ctx context.Context, it Item) {
 	acct := o.accounts[it.Account]
 	if acct == nil || !*acct.AppendSent || o.opts.Copier == nil {
-		o.store.setOutcome(ctx, it.ID, Done, o.opts.Now(), "", false)
+		o.recordOutcome(ctx, it.ID, Done, o.opts.Now(), "", false)
 		return
 	}
 	if err := o.opts.Copier.AppendSent(ctx, it.Account, it.Stored); err != nil {
 		next := o.opts.Now().Add(backoff(it.Attempts))
-		o.store.setOutcome(ctx, it.ID, Sent, next, "copying to Sent: "+err.Error(), false)
+		o.recordOutcome(ctx, it.ID, Sent, next, "copying to Sent: "+err.Error(), false)
 		o.log.Info("copy to Sent will be retried", "id", it.ID, "err", err)
 		return
 	}
-	o.store.setOutcome(ctx, it.ID, Done, o.opts.Now(), "", false)
+	o.recordOutcome(ctx, it.ID, Done, o.opts.Now(), "", false)
 }
 
 // backoff is the wait before attempt n+1: 30 s, 1, 2, 4, 8, 16, 32 minutes.

@@ -57,7 +57,7 @@ func main() {
 		defer cleanup()
 		w := new(app.Window)
 		w.Option(app.Title("foonmail"), app.Size(unit.Dp(1000), unit.Dp(720)))
-		u.w = w
+		u.w.Store(w)
 		u.expl = explorer.NewExplorer(w)
 		if err := run(w, u); err != nil {
 			fmt.Fprintln(os.Stderr, "foonmail:", err)
