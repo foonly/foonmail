@@ -1,5 +1,21 @@
 # Changelog
 
+### v1.1.2 (2026-12-01)
+
+#### Bug Fixes
+
+- address low-severity and hygiene audit findings (f0d0c54)
+- address medium security, sync, outbox, and UI audit findings (11f5161)
+- address critical and high security and reliability audit findings (90f28cb)
+
+#### Documentation
+
+- note when the Gio vsync workaround can go (3091148)
+
+#### Maintenance
+
+- remove throwaway compose-proto and list-proto commands (0630a37)
+
 ### v1.1.1 (2026-11-29)
 
 #### Bug Fixes
