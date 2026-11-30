@@ -130,6 +130,8 @@ func setup(configPath, accountName string, log *slog.Logger) (*ui, func(), error
 		if err == nil {
 			go u.follow(events)
 			cleanup = func() { stop(); conn.Close(); db.Close() }
+		} else {
+			cleanup = func() { conn.Close(); db.Close() }
 		}
 	}
 	u.reload()

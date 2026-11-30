@@ -85,6 +85,9 @@ func writeStallFile(stacks []byte) (string, error) {
 		return "", err
 	}
 	path := filepath.Join(dir, "foonmail", "gui-stall.txt")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return "", err
+	}
 	head := "foonmail event loop stuck at " + time.Now().Format(time.RFC3339) + "\n\n"
 	return path, os.WriteFile(path, append([]byte(head), stacks...), 0o600)
 }

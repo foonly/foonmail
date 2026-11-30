@@ -457,15 +457,18 @@ func (s *Syncer) moveMessages(ctx context.Context, c *imapclient.Client, f cache
 		messageID string
 		raw       []byte
 	}
+	const maxStashBytes = 32 << 20
 	var stash []stashed
+	stashBytes := 0
 	for _, uid := range req.uids {
 		id, err := s.db.Location(ctx, f.ID, uid)
 		if err != nil {
 			continue
 		}
-		if raw, err := s.db.Raw(ctx, id); err == nil && raw != nil {
+		if raw, err := s.db.Raw(ctx, id); err == nil && raw != nil && stashBytes+len(raw) <= maxStashBytes {
 			if h, err := s.db.Header(ctx, id); err == nil && h.MessageID != "" {
 				stash = append(stash, stashed{h.MessageID, raw})
+				stashBytes += len(raw)
 			}
 		}
 	}

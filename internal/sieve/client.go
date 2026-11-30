@@ -199,11 +199,13 @@ func (c *Client) response() ([][]string, error) {
 	}
 }
 
+const maxLineBytes = 64 << 10
+
 // readLine reads one response line: atoms, quoted strings, literals
 // ({n} then n bytes) and a parenthesised response code kept as one item.
 func (c *Client) readLine() ([]string, error) {
 	var items []string
-	for {
+	for len(items) < 256 {
 		b, err := c.r.ReadByte()
 		if err != nil {
 			return nil, err
@@ -226,11 +228,22 @@ func (c *Client) readLine() ([]string, error) {
 			}
 			items = append(items, s)
 		case b == '(':
-			s, err := c.r.ReadString(')')
-			if err != nil {
-				return nil, err
+			var sb strings.Builder
+			sb.WriteByte('(')
+			for {
+				nb, err := c.r.ReadByte()
+				if err != nil {
+					return nil, err
+				}
+				sb.WriteByte(nb)
+				if nb == ')' {
+					break
+				}
+				if sb.Len() > maxLineBytes {
+					return nil, errors.New("response code too long")
+				}
 			}
-			items = append(items, "("+s)
+			items = append(items, sb.String())
 		default:
 			var sb strings.Builder
 			sb.WriteByte(b)
@@ -244,10 +257,14 @@ func (c *Client) readLine() ([]string, error) {
 					break
 				}
 				sb.WriteByte(nb)
+				if sb.Len() > maxLineBytes {
+					return nil, errors.New("response atom too long")
+				}
 			}
 			items = append(items, sb.String())
 		}
 	}
+	return nil, errors.New("too many items on response line")
 }
 
 func (c *Client) readQuoted() (string, error) {
@@ -268,6 +285,9 @@ func (c *Client) readQuoted() (string, error) {
 			sb.WriteByte(nb)
 		default:
 			sb.WriteByte(b)
+		}
+		if sb.Len() > maxLineBytes {
+			return "", errors.New("quoted string too long")
 		}
 	}
 }
@@ -292,7 +312,7 @@ func (c *Client) readLiteral() (string, error) {
 }
 
 func quote(s string) string {
-	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\r", "", "\n", "", "\x00", "").Replace(s) + `"`
 }
 
 // literal sends s as a non-synchronizing literal, which every ManageSieve

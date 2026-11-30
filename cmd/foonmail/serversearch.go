@@ -96,7 +96,7 @@ func (u *ui) startServerSearch() {
 		u.post(func() {
 			if u.server != s {
 				if err == nil {
-					go u.daemon.CancelSearch(context.Background(), id)
+					go u.cancelSearch(id)
 				}
 				return
 			}
@@ -228,8 +228,14 @@ func (u *ui) endServerSearch() {
 	}
 	u.server = nil
 	if s.running && s.id != 0 && u.daemon != nil {
-		go u.daemon.CancelSearch(context.Background(), s.id)
+		go u.cancelSearch(s.id)
 	}
+}
+
+func (u *ui) cancelSearch(id int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = u.daemon.CancelSearch(ctx, id)
 }
 
 // leaveServerSearch goes back to the list as it was before the search.

@@ -48,7 +48,7 @@ func watchNetwork(ctx context.Context, wake func(), log *slog.Logger) {
 
 	var state uint32 = nmUnknown
 	if v, err := conn.Object(nmName, nmPath).GetProperty(nmName + ".State"); err != nil {
-		log.Info("NetworkManager isn't running: not watching the network", "err", err)
+		log.Info("NetworkManager isn't running yet; will watch if it starts", "err", err)
 	} else if s, ok := v.Value().(uint32); ok {
 		state = s
 	}

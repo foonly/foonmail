@@ -35,6 +35,9 @@ func Open(path string) (*DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
+	if f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+		f.Close()
+	}
 	// Immediate transactions take the write lock up front, so two writers
 	// wait on busy_timeout instead of failing on lock upgrade.
 	dsn := path + "?_txlock=immediate" +
@@ -46,6 +49,7 @@ func Open(path string) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
+	sqldb.SetMaxOpenConns(1)
 	d := &DB{db: sqldb}
 	if err := d.migrate(); err != nil {
 		sqldb.Close()

@@ -177,6 +177,9 @@ func (u *ui) updateList(gtx layout.Context) {
 		if !ok || ke.State != key.Press {
 			continue
 		}
+		if ke.Name != "D" && ke.Name != key.NameDeleteForward {
+			u.pendingDelete = ""
+		}
 		page := max(1, u.viewH/u.rowH-1)
 		if ke.Name == "?" {
 			u.openHelp()
@@ -656,6 +659,9 @@ func (u *ui) updateView(gtx layout.Context) {
 		ke, ok := ev.(key.Event)
 		if !ok || ke.State != key.Press {
 			continue
+		}
+		if ke.Name != "D" && ke.Name != key.NameDeleteForward {
+			u.pendingDelete = ""
 		}
 		page := u.viewH * 9 / 10
 		switch name := ke.Name; {

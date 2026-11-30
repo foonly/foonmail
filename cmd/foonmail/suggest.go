@@ -151,7 +151,11 @@ func (u *ui) loadContacts() {
 			return
 		}
 		ranked := rankContacts(cs, time.Now())
-		u.post(func() { u.contacts = ranked })
+		u.post(func() {
+			if u.accountID == account {
+				u.contacts = ranked
+			}
+		})
 	}()
 }
 

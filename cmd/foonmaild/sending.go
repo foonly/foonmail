@@ -124,7 +124,7 @@ func (h *hub) handleOutbox(ev outbox.Event) {
 	}
 	h.sendNotes[ev.ID] = id
 	switch ev.Kind {
-	case outbox.SentOK, outbox.Undone:
+	case outbox.SentOK, outbox.Undone, outbox.FailedSend:
 		delete(h.sendNotes, ev.ID) // finished: the next notification starts fresh
 	}
 }

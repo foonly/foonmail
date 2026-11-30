@@ -71,6 +71,7 @@ func itoa(i int) string { return strconv.Itoa(i) }
 
 type unionFind struct {
 	parent map[string]string
+	rank   map[string]int
 }
 
 func (u *unionFind) find(x string) string {
@@ -79,17 +80,32 @@ func (u *unionFind) find(x string) string {
 		u.parent[x] = x
 		return x
 	}
-	if p == x {
-		return x
+	root := x
+	for p != root {
+		root = p
+		p = u.parent[root]
 	}
-	root := u.find(p)
-	u.parent[x] = root
+	for curr := x; curr != root; {
+		next := u.parent[curr]
+		u.parent[curr] = root
+		curr = next
+	}
 	return root
 }
 
 func (u *unionFind) union(a, b string) {
 	ra, rb := u.find(a), u.find(b)
-	if ra != rb {
-		u.parent[rb] = ra
+	if ra == rb {
+		return
+	}
+	if u.rank == nil {
+		u.rank = map[string]int{}
+	}
+	if u.rank[ra] < u.rank[rb] {
+		ra, rb = rb, ra
+	}
+	u.parent[rb] = ra
+	if u.rank[ra] == u.rank[rb] {
+		u.rank[ra]++
 	}
 }

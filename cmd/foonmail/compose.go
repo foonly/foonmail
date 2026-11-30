@@ -311,7 +311,7 @@ func defaultEditor() []string {
 	if ed == "" {
 		ed = "micro"
 	}
-	return append([]string{"foot"}, strings.Fields(ed)...)
+	return append([]string{"foot", "--"}, strings.Fields(ed)...)
 }
 
 // pickFiles attaches files chosen in the desktop's file picker.

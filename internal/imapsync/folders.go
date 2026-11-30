@@ -71,7 +71,10 @@ func (s *Syncer) folderSession(ctx context.Context, wake <-chan struct{}) error 
 			}
 			for _, f := range s.resolveWatched(folders) {
 				if err := s.pollFolder(ctx, c, f, condstore); err != nil {
-					return err
+					if cerr := closedErr(c, err); cerr != nil {
+						return cerr
+					}
+					s.log.Warn("polling watched folder", "folder", f.Name, "err", err)
 				}
 			}
 			poll.Reset(s.acct.Folders.PollInterval)

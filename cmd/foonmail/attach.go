@@ -156,15 +156,14 @@ func attachmentName(a render.Attachment) string {
 // openDir is a new private directory for files handed to other programs,
 // under $XDG_RUNTIME_DIR, which is emptied at logout.
 func openDir() (string, error) {
-	base := os.Getenv("XDG_RUNTIME_DIR")
-	if base == "" {
-		base = os.TempDir()
+	if base := os.Getenv("XDG_RUNTIME_DIR"); base != "" {
+		base = filepath.Join(base, "foonmail")
+		if err := os.MkdirAll(base, 0o700); err != nil {
+			return "", err
+		}
+		return os.MkdirTemp(base, "open-")
 	}
-	base = filepath.Join(base, "foonmail")
-	if err := os.MkdirAll(base, 0o700); err != nil {
-		return "", err
-	}
-	return os.MkdirTemp(base, "open-")
+	return os.MkdirTemp(os.TempDir(), "foonmail-open-*")
 }
 
 // writeNew writes data to dir/name without replacing a file there: if the

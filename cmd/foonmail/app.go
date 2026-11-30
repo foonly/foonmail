@@ -624,6 +624,7 @@ func (u *ui) showFolder(f cache.Folder) {
 	}
 	u.endServerSearch()
 	u.folder = f
+	u.pendingDelete = ""
 	u.similar = nil
 	clear(u.wasUnread)
 	u.clearMarks()

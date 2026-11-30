@@ -50,7 +50,6 @@ func (u *ui) autosave() {
 	if c == nil || !c.dirty || c.autosave == "" {
 		return
 	}
-	c.dirty = false
 	data, err := json.Marshal(unsent{Draft: *c.draft(), Answering: c.answering, DraftOf: c.draftOf, Saved: u.now()})
 	if err == nil {
 		err = writeAtomic(c.autosave, data)
@@ -58,7 +57,9 @@ func (u *ui) autosave() {
 	if err != nil {
 		u.log.Warn("keeping a copy of the message being written", "err", err)
 		u.notice = "Couldn't keep a copy of this message on disk: " + err.Error()
+		return
 	}
+	c.dirty = false
 }
 
 // removeAutosave deletes the autosave file once its message has been

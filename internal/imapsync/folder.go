@@ -213,7 +213,9 @@ func addresses(as []imap.Address) []cache.Address {
 	return out
 }
 
-func trimAngle(s string) string { return strings.TrimSuffix(strings.TrimPrefix(s, "<"), ">") }
+func trimAngle(s string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(s), "<"), ">")
+}
 
 func flagStrings(flags []imap.Flag) []string {
 	out := make([]string, len(flags))

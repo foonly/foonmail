@@ -186,11 +186,6 @@ func quoteDepth(line string) int {
 	return d
 }
 
-// hasCollapsible reports whether h would change anything.
-func hasCollapsible(m *render.Message) bool {
-	return slices.ContainsFunc(m.Quotes, func(q render.Quote) bool { return q.Trailing })
-}
-
 // linkLines lists the numbered links, each fitting width characters.
 func linkLines(links []render.Link, width int) []string {
 	out := make([]string, len(links))
@@ -221,14 +216,6 @@ func attachmentLines(m *render.Message) []string {
 		out = append(out, fmt.Sprintf("#%d %s  (%s, %s)", i+1, render.SafeFilename(a.Filename), a.ContentType, humanSize(a.Size)))
 	}
 	return out
-}
-
-func addressList(as []render.Address) string {
-	s := make([]string, len(as))
-	for i, a := range as {
-		s[i] = a.String()
-	}
-	return strings.Join(s, ", ")
 }
 
 // linkURL returns the URL for a typed link number, if it is one that may be

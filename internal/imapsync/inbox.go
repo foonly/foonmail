@@ -1,6 +1,7 @@
 package imapsync
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"slices"
@@ -273,7 +274,7 @@ func (s *Syncer) fetchNew(ctx context.Context, c *imapclient.Client, l *live, co
 	}
 	// "n:*" returns the last message even when there is nothing past n.
 	msgs = slices.DeleteFunc(msgs, func(m cache.NewMessage) bool { return m.UID <= l.lastUID() })
-	slices.SortFunc(msgs, func(a, b cache.NewMessage) int { return int(a.UID) - int(b.UID) })
+	slices.SortFunc(msgs, func(a, b cache.NewMessage) int { return cmp.Compare(a.UID, b.UID) })
 	if len(msgs) == 0 {
 		return nil
 	}

@@ -261,8 +261,12 @@ func (h *hub) handle(ctx context.Context, ev imapsync.Event) {
 	case imapsync.NewMail:
 		a := h.accounts[ev.Account]
 		notifyIt, reason := shouldNotify(a.own, ev)
-		h.log.Info("new mail", "account", ev.Account, "from", ev.Envelope.From.String(),
-			"subject", ev.Envelope.Subject, "notify", notifyIt, "reason", reason)
+		if a.cfg != nil && a.cfg.NotifyDetails != nil && *a.cfg.NotifyDetails {
+			h.log.Info("new mail", "account", ev.Account, "from", ev.Envelope.From.String(),
+				"subject", ev.Envelope.Subject, "notify", notifyIt, "reason", reason)
+		} else {
+			h.log.Info("new mail", "account", ev.Account, "uid", ev.UID, "notify", notifyIt, "reason", reason)
+		}
 		if !notifyIt {
 			return
 		}

@@ -73,4 +73,8 @@ CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
 	DELETE FROM message_text WHERE rowid = old.id;
 END;
 `,
+	// 2: index for Correspondents (WHERE account_id = ? ORDER BY date).
+	`
+CREATE INDEX IF NOT EXISTS messages_account_date ON messages (account_id, date);
+`,
 }
