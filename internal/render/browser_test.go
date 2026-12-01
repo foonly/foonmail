@@ -135,3 +135,44 @@ func TestRiskyBypassesBlocked(t *testing.T) {
 		t.Error("PDF flagged as risky content")
 	}
 }
+
+func TestBrowserPageCIDPrefixes(t *testing.T) {
+	raw := []byte(strings.ReplaceAll(`From: Bob <bob@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/related; boundary=rel
+
+--rel
+Content-Type: text/html
+
+<style>p{background:url(cid:img10)}</style><img src="cid:img1"><img src="CID:img10"><img src="cid:gone">
+--rel
+Content-Type: image/png
+Content-ID: <img1>
+Content-Transfer-Encoding: base64
+
+AAAA
+--rel
+Content-Type: image/gif
+Content-ID: <img10>
+Content-Transfer-Encoding: base64
+
+BBBB
+--rel--
+`, "\n", "\r\n"))
+	m := mustRender(t, raw, Options{})
+	page, err := BrowserPage(m, raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(page)
+	for _, want := range []string{
+		`<img src="data:image/png;base64,AAAA"/>`,
+		`<img src="data:image/gif;base64,BBBB"/>`,
+		`url(data:image/gif;base64,BBBB)`,
+		`<img src="cid:gone"/>`,
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %s in:\n%s", want, s)
+		}
+	}
+}

@@ -39,6 +39,7 @@ func TestShortLink(t *testing.T) {
 			"click.mailer.example → shop.example.com/collectio…"},
 		{"http://tracker.example/r?url=https%3A%2F%2Fshop.example.com%2F", 60, "http://tracker.example → shop.example.com"},
 		{"https://example.com/docs", 60, "example.com/docs"},
+		{"https://\u0430pple.com/r?url=https%3A%2F%2Fapple.com%2F", 60, "xn--pple-43d.com → apple.com"},
 	}
 	for _, c := range cases {
 		if got := ShortLink(c.in, c.max); got != c.want {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -32,35 +33,79 @@ func BrowserPage(m *Message, raw []byte) ([]byte, error) {
 	if !m.HasHTML {
 		return nil, ErrNoHTML
 	}
-	page := sanitizeBrowserHTML(m.HTML)
-	for _, a := range m.Attachments {
-		if a.ContentID == "" || !strings.Contains(page, "cid:"+a.ContentID) {
-			continue
-		}
-		data, err := AttachmentData(raw, a.Index)
-		if err != nil {
-			continue // shown as a missing image
-		}
-		uri := "data:" + a.ContentType + ";base64," + base64.StdEncoding.EncodeToString(data)
-		page = strings.ReplaceAll(page, "cid:"+a.ContentID, uri)
-	}
-	return []byte(browserHead + page), nil
-}
-
-// sanitizeBrowserHTML strips HTML elements that can bypass CSP or initiate
-// navigations/network hints (such as <meta http-equiv="refresh"> and
-// <link rel="dns-prefetch">) along with active/embedded elements.
-func sanitizeBrowserHTML(src string) string {
-	doc, err := html.Parse(strings.NewReader(src))
+	doc, err := html.Parse(strings.NewReader(m.HTML))
 	if err != nil {
-		return ""
+		return []byte(browserHead), nil
 	}
 	stripUnsafeNodes(doc)
+	inlineCIDs(doc, cidResolver(m, raw))
 	var buf bytes.Buffer
 	if err := html.Render(&buf, doc); err != nil {
-		return ""
+		return []byte(browserHead), nil
 	}
-	return buf.String()
+	return []byte(browserHead + buf.String()), nil
+}
+
+// cidReference matches a cid: address in an attribute or a style sheet.
+// It ends where a URL in HTML or CSS would.
+var cidReference = regexp.MustCompile(`(?i)cid:([^\s"'()<>]+)`)
+
+// cidResolver returns the data: address of the part with a Content-ID,
+// or "" if there is none. Each part is read once.
+func cidResolver(m *Message, raw []byte) func(id string) string {
+	byID := map[string]Attachment{}
+	for _, a := range m.Attachments {
+		if a.ContentID != "" {
+			if _, ok := byID[a.ContentID]; !ok {
+				byID[a.ContentID] = a
+			}
+		}
+	}
+	done := map[string]string{}
+	return func(id string) string {
+		if uri, ok := done[id]; ok {
+			return uri
+		}
+		uri := ""
+		if a, ok := byID[id]; ok {
+			if data, err := AttachmentData(raw, a.Index); err == nil {
+				uri = "data:" + a.ContentType + ";base64," + base64.StdEncoding.EncodeToString(data)
+			}
+		}
+		done[id] = uri
+		return uri
+	}
+}
+
+// inlineCIDs replaces each whole cid: reference in attribute values and
+// style elements with the part it names. Matching whole references keeps
+// "cid:img1" from being replaced inside "cid:img10". A reference to no
+// part is left as it is, and shows as a missing image.
+func inlineCIDs(n *html.Node, resolve func(string) string) {
+	replace := func(s string) string {
+		if !strings.Contains(strings.ToLower(s), "cid:") {
+			return s
+		}
+		return cidReference.ReplaceAllStringFunc(s, func(ref string) string {
+			if uri := resolve(ref[len("cid:"):]); uri != "" {
+				return uri
+			}
+			return ref
+		})
+	}
+	for c := n.FirstChild; c != nil; c = c.NextSibling {
+		switch c.Type {
+		case html.ElementNode:
+			for i := range c.Attr {
+				c.Attr[i].Val = replace(c.Attr[i].Val)
+			}
+		case html.TextNode:
+			if n.Type == html.ElementNode && n.DataAtom == atom.Style {
+				c.Data = replace(c.Data)
+			}
+		}
+		inlineCIDs(c, resolve)
+	}
 }
 
 func stripUnsafeNodes(n *html.Node) {
@@ -96,32 +141,32 @@ var riskyToOpen = map[string]bool{
 }
 
 var riskyTypes = map[string]bool{
-	"application/x-desktop":                        true,
-	"application/x-executable":                     true,
-	"application/x-sharedlib":                      true,
-	"application/x-shellscript":                    true,
-	"text/x-shellscript":                           true,
-	"application/x-sh":                             true,
-	"application/x-csh":                            true,
-	"text/x-python":                                true,
-	"application/x-perl":                           true,
-	"application/x-php":                            true,
-	"application/x-ruby":                           true,
-	"application/x-msdownload":                     true,
-	"application/x-msdos-program":                  true,
+	"application/x-desktop":                         true,
+	"application/x-executable":                      true,
+	"application/x-sharedlib":                       true,
+	"application/x-shellscript":                     true,
+	"text/x-shellscript":                            true,
+	"application/x-sh":                              true,
+	"application/x-csh":                             true,
+	"text/x-python":                                 true,
+	"application/x-perl":                            true,
+	"application/x-php":                             true,
+	"application/x-ruby":                            true,
+	"application/x-msdownload":                      true,
+	"application/x-msdos-program":                   true,
 	"application/vnd.microsoft.portable-executable": true,
-	"application/x-msi":                            true,
-	"application/x-appimage":                       true,
-	"application/java-archive":                     true,
-	"text/html":                                    true,
-	"application/xhtml+xml":                        true,
-	"image/svg+xml":                                true,
-	"text/xml":                                     true,
-	"application/xml":                              true,
-	"application/javascript":                       true,
-	"application/x-javascript":                     true,
-	"application/ecmascript":                       true,
-	"text/javascript":                              true,
+	"application/x-msi":                             true,
+	"application/x-appimage":                        true,
+	"application/java-archive":                      true,
+	"text/html":                                     true,
+	"application/xhtml+xml":                         true,
+	"image/svg+xml":                                 true,
+	"text/xml":                                      true,
+	"application/xml":                               true,
+	"application/javascript":                        true,
+	"application/x-javascript":                      true,
+	"application/ecmascript":                        true,
+	"text/javascript":                               true,
 }
 
 // RiskyToOpen reports whether an attachment shouldn't be handed to the

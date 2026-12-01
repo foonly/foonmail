@@ -3,8 +3,10 @@ package render
 import (
 	"bytes"
 	"encoding/base64"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // raw builds a message from header lines and a body, with CRLF line ends.
@@ -414,5 +416,68 @@ func TestSafeFilenameLengthCap(t *testing.T) {
 	got := SafeFilename(long)
 	if len(got) > maxFilename || !strings.HasSuffix(got, ".pdf") {
 		t.Errorf("SafeFilename(long) len=%d got=%q", len(got), got)
+	}
+}
+
+// nested builds a message with depth levels of multipart around a text part.
+func nested(depth int, text string) []byte {
+	var b strings.Builder
+	b.WriteString("From: a@example.com\r\nSubject: deep\r\nMIME-Version: 1.0\r\n" +
+		"Content-Type: multipart/mixed; boundary=b0\r\n\r\n")
+	for i := 0; i < depth; i++ {
+		fmt.Fprintf(&b, "--b%d\r\nContent-Type: multipart/mixed; boundary=b%d\r\n\r\n", i, i+1)
+	}
+	fmt.Fprintf(&b, "--b%d\r\nContent-Type: text/plain\r\n\r\n%s\r\n", depth, text)
+	for i := depth; i >= 0; i-- {
+		fmt.Fprintf(&b, "--b%d--\r\n", i)
+	}
+	return []byte(b.String())
+}
+
+func TestDeepMultipartNoQuadraticHang(t *testing.T) {
+	// Unbounded, 20000 levels (about 1 MB) took two minutes.
+	msg := nested(20000, "too deep")
+	start := time.Now()
+	m, err := Render(msg, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(m.Text, "too deep") {
+		t.Error("a part below the depth limit was shown")
+	}
+	if _, err := AttachmentData(msg, 0); err == nil {
+		t.Error("AttachmentData found a part below the depth limit")
+	}
+	if d := time.Since(start); d > 5*time.Second {
+		t.Errorf("took %v", d)
+	}
+
+	// Ordinary nesting still renders.
+	if m := mustRender(t, nested(5, "shallow"), Options{}); m.Text != "shallow" {
+		t.Errorf("text = %q", m.Text)
+	}
+}
+
+func TestPartLimitCountsContainers(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("From: a@example.com\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=top\r\n\r\n")
+	for i := 0; i < maxParts; i++ {
+		fmt.Fprintf(&b, "--top\r\nContent-Type: multipart/mixed; boundary=e%d\r\n\r\n--e%d--\r\n", i, i)
+	}
+	b.WriteString("--top\r\nContent-Type: application/pdf\r\n\r\nx\r\n--top--\r\n")
+	m := mustRender(t, []byte(b.String()), Options{})
+	if len(m.Attachments) != 0 {
+		t.Errorf("attachments after %d empty containers: %d", maxParts, len(m.Attachments))
+	}
+}
+
+func TestLongBodyCutWithWarning(t *testing.T) {
+	body := strings.Repeat("word ", maxBodyBytes/5+100)
+	m := mustRender(t, raw([]string{"From: a@example.com", "Content-Type: text/plain"}, body), Options{})
+	if len(m.Text) > maxBodyBytes {
+		t.Errorf("text is %d bytes", len(m.Text))
+	}
+	if len(m.Warnings) != 1 || !strings.Contains(m.Warnings[0], "only the beginning") {
+		t.Errorf("warnings = %q", m.Warnings)
 	}
 }

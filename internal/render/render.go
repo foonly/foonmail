@@ -115,19 +115,18 @@ type Message struct {
 // Render parses and renders a raw RFC 5322 message.
 func Render(raw []byte, opts Options) (*Message, error) {
 	m := &Message{}
-	r, err := mail.CreateReader(bytes.NewReader(raw))
+	e, warn, err := readMessage(raw)
 	if err != nil {
-		if r == nil {
-			return nil, err
-		}
-		m.Warnings = append(m.Warnings, err.Error())
+		return nil, err
 	}
-	defer r.Close()
-	m.readHeader(&r.Header)
+	if warn != "" {
+		m.Warnings = append(m.Warnings, warn)
+	}
+	m.readHeader(&mail.Header{Header: e.Header})
 
 	var plain, plainFormat, plainDelSp string
 	var html string
-	err = walkParts(r, func(p part) error {
+	err = walkParts(e, func(p part) error {
 		switch {
 		case p.body && p.mediaType == "text/plain" && !m.HasPlain:
 			m.HasPlain = true
@@ -291,7 +290,8 @@ func addresses(h *mail.Header, key string) []Address {
 }
 
 const (
-	maxParts     = 512
+	maxParts     = 512 // leaves and containers
+	maxDepth     = 32  // levels of multipart
 	maxBodyBytes = 10 << 20
 	maxFilename  = 200
 )
@@ -319,9 +319,11 @@ func (p part) attachment(index, size int) Attachment {
 	}
 }
 
+// readPart reads a part, up to limit bytes if limit > 0. A part cut short
+// says so in the warning, so the missing end doesn't pass unnoticed.
 func readPart(r io.Reader, limit int64) ([]byte, string, error) {
 	if limit > 0 {
-		r = io.LimitReader(r, limit)
+		r = io.LimitReader(r, limit+1)
 	}
 	data, err := io.ReadAll(r)
 	if err != nil {
@@ -329,6 +331,9 @@ func readPart(r io.Reader, limit int64) ([]byte, string, error) {
 			return data, err.Error(), nil
 		}
 		return nil, "", err
+	}
+	if limit > 0 && int64(len(data)) > limit {
+		return data[:limit], fmt.Sprintf("the text is longer than %d MB; only the beginning is shown", limit>>20), nil
 	}
 	return data, "", nil
 }
@@ -344,10 +349,23 @@ func countPart(r io.Reader) (int, string, error) {
 	return int(n), "", nil
 }
 
-// walkParts calls f for every leaf part, in order.
-func walkParts(r *mail.Reader, f func(part) error) error {
-	for count := 0; count < maxParts; count++ {
-		mp, err := r.NextPart()
+// walkParts calls f for every leaf part of e, in order. It stops after
+// maxParts parts (containers count too) and doesn't descend below
+// maxDepth levels of multipart: each level wraps another reader around
+// the one above, so a deeply nested message would cost time quadratic
+// in its size. A part too deep is left out.
+func walkParts(e *message.Entity, f func(part) error) error {
+	count := 0
+	mr := e.MultipartReader()
+	if mr == nil {
+		return f(leafPart(e, ""))
+	}
+	return walkMultipart(mr, 1, &count, f)
+}
+
+func walkMultipart(mr message.MultipartReader, depth int, count *int, f func(part) error) error {
+	for *count < maxParts {
+		p, err := mr.NextPart()
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
@@ -358,50 +376,79 @@ func walkParts(r *mail.Reader, f func(part) error) error {
 			}
 			warning = err.Error()
 		}
-		var p part
-		p.warning = warning
-		p.r = mp.Body
-		switch h := mp.Header.(type) {
-		case *mail.InlineHeader:
-			p.mediaType, p.params, _ = h.ContentType()
-			p.disposition, _, _ = h.ContentDisposition()
-			p.contentID = strings.Trim(h.Get("Content-Id"), "<> ")
-			_, dparams, _ := h.ContentDisposition()
-			p.filename = dparams["filename"]
-			if p.filename == "" {
-				p.filename = p.params["name"]
+		*count++
+		if pmr := p.MultipartReader(); pmr != nil {
+			if depth >= maxDepth {
+				continue // too deep: skipped, its body is discarded by the next NextPart
 			}
-			p.body = (p.mediaType == "text/plain" || p.mediaType == "text/html") && p.filename == ""
-		case *mail.AttachmentHeader:
-			p.mediaType, p.params, _ = h.ContentType()
-			p.disposition, _, _ = h.ContentDisposition()
-			p.contentID = strings.Trim(h.Get("Content-Id"), "<> ")
-			p.filename, _ = h.Filename()
-			if p.filename == "" {
-				p.filename = p.params["name"]
+			if err := walkMultipart(pmr, depth+1, count, f); err != nil {
+				return err
 			}
+			continue
 		}
-		p.mediaType = strings.ToLower(p.mediaType)
-		if err := f(p); err != nil {
+		if err := f(leafPart(p, warning)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// leafPart describes a non-multipart entity, telling text meant to be
+// shown from attachments the way go-message's mail reader does.
+func leafPart(e *message.Entity, warning string) part {
+	p := part{warning: warning, r: e.Body}
+	t, _, _ := e.Header.ContentType()
+	disp, _, _ := e.Header.ContentDisposition()
+	if disp == "inline" || (disp != "attachment" && strings.HasPrefix(t, "text/")) {
+		h := mail.InlineHeader{Header: e.Header}
+		p.mediaType, p.params, _ = h.ContentType()
+		p.disposition, _, _ = h.ContentDisposition()
+		p.contentID = strings.Trim(h.Get("Content-Id"), "<> ")
+		_, dparams, _ := h.ContentDisposition()
+		p.filename = dparams["filename"]
+		if p.filename == "" {
+			p.filename = p.params["name"]
+		}
+		p.body = (p.mediaType == "text/plain" || p.mediaType == "text/html") && p.filename == ""
+	} else {
+		h := mail.AttachmentHeader{Header: e.Header}
+		p.mediaType, p.params, _ = h.ContentType()
+		p.disposition, _, _ = h.ContentDisposition()
+		p.contentID = strings.Trim(h.Get("Content-Id"), "<> ")
+		p.filename, _ = h.Filename()
+		if p.filename == "" {
+			p.filename = p.params["name"]
+		}
+	}
+	p.mediaType = strings.ToLower(p.mediaType)
+	return p
+}
+
+// readMessage parses a message's header and prepares its body for
+// walkParts. An unknown charset or encoding at the top is a warning.
+func readMessage(raw []byte) (*message.Entity, string, error) {
+	e, err := message.Read(bytes.NewReader(raw))
+	if err != nil {
+		if e == nil || (!message.IsUnknownCharset(err) && !message.IsUnknownEncoding(err)) {
+			return nil, "", err
+		}
+		return e, err.Error(), nil
+	}
+	return e, "", nil
+}
+
 // AttachmentData returns the decoded content of attachment index, as listed
 // in Message.Attachments.
 func AttachmentData(raw []byte, index int) ([]byte, error) {
-	r, err := mail.CreateReader(bytes.NewReader(raw))
-	if r == nil {
+	e, _, err := readMessage(raw)
+	if err != nil {
 		return nil, err
 	}
-	defer r.Close()
 	n := 0
 	var plainSeen, htmlSeen bool
 	var found []byte
 	errFound := errors.New("found")
-	err = walkParts(r, func(p part) error {
+	err = walkParts(e, func(p part) error {
 		switch {
 		case p.body && p.mediaType == "text/plain" && !plainSeen:
 			plainSeen = true

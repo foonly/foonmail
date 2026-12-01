@@ -22,6 +22,11 @@ func TestShortURL(t *testing.T) {
 		{"https://a-very-long-subdomain.of-a-tracking-provider.example.com/x/y/z", 30,
 			"a-very-long-subdomain.of-a-tracking-provider.example.com/…"},
 		{"not a url at all, just text that is rather long", 20, "not a url at all, j…"},
+		// A look-alike host shows as what it is.
+		{"https://\u0430pple.com/login", 60, "xn--pple-43d.com/login"},
+		{"https://b\u00fccher.example:8443/", 60, "xn--bcher-kva.example:8443"},
+		{"https://example.com/?q=\u202egnp.exe", 60, "example.com/?q=gnp.exe"},
+		{"mailto:hi@\u0430pple.com", 60, "hi@xn--pple-43d.com"},
 	}
 	for _, c := range cases {
 		if got := ShortURL(c.in, c.max); got != c.want {

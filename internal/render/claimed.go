@@ -85,7 +85,7 @@ func ShortLink(raw string, max int) string {
 		return ShortURL(raw, max)
 	}
 	u, _ := url.Parse(raw)
-	head := u.Host
+	head := displayHost(u)
 	if !strings.EqualFold(u.Scheme, "https") {
 		head = u.Scheme + "://" + head
 	}
