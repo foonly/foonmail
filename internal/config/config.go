@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -110,8 +111,8 @@ func (a *Account) IsGmail() bool {
 	return h == "imap.gmail.com" || h == "imap.googlemail.com"
 }
 
-// Address is host:port.
-func (s Server) Address() string { return fmt.Sprintf("%s:%d", s.Host, s.Port) }
+// Address is host:port, with an IPv6 host in brackets.
+func (s Server) Address() string { return net.JoinHostPort(s.Host, strconv.Itoa(s.Port)) }
 
 // SecretService returns the attributes the password is stored under in
 // the keyring: service "foonmail/<host>" and username "<username>".
@@ -298,6 +299,12 @@ func (c *Config) validate() []string {
 			}
 			if _, err := mail.ParseAddress(al); err != nil {
 				add("%s: alias %q is not a valid address or @domain", where, al)
+			}
+		}
+		if a.ManageSieve != "" && a.ManageSieve != "off" {
+			host, port, err := net.SplitHostPort(a.ManageSieve)
+			if n, perr := strconv.Atoi(port); err != nil || host == "" || perr != nil || n < 1 || n > 65535 {
+				add("%s: managesieve must be \"host:port\" or \"off\", not %q", where, a.ManageSieve)
 			}
 		}
 		p = append(p, validateServer(where+": imap", a.IMAP)...)

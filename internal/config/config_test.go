@@ -299,3 +299,26 @@ func TestSieveAddress(t *testing.T) {
 		}
 	}
 }
+
+func TestManageSieveSetting(t *testing.T) {
+	for setting, ok := range map[string]bool{
+		"off": true, "sieve.example.org:2000": true, "[2001:db8::1]:4190": true,
+		"sieve.example.org": false, ":4190": false, "sieve.example.org:sieve": false, "sieve.example.org:0": false,
+	} {
+		_, err := Load(write(t, minimal+"\n[[account]]\nname = \"other\"\nemail = \"o@example.org\"\nmanagesieve = \""+
+			setting+"\"\n[account.imap]\nhost = \"mail.example.org\"\nusername = \"o\"\n"))
+		if got := err == nil; got != ok {
+			t.Errorf("managesieve %q: err %v", setting, err)
+		}
+	}
+}
+
+// An IPv6 host needs brackets to be dialled.
+func TestServerAddress(t *testing.T) {
+	if got := (Server{Host: "2001:db8::1", Port: 993}).Address(); got != "[2001:db8::1]:993" {
+		t.Errorf("IPv6: %q", got)
+	}
+	if got := (Server{Host: "mail.example.org", Port: 993}).Address(); got != "mail.example.org:993" {
+		t.Errorf("name: %q", got)
+	}
+}
