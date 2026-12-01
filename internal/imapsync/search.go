@@ -104,7 +104,7 @@ func (s *Syncer) Search(ctx context.Context, words []string, report func(SearchE
 				return ctx.Err()
 			}
 			if c == nil {
-				if c, err = s.connect(ctx, nil); err != nil {
+				if c, err = s.connect(ctx, nil, nil); err != nil {
 					c = nil
 					return fmt.Errorf("%w: %v", ErrOffline, err)
 				}

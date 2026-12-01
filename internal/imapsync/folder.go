@@ -61,11 +61,19 @@ func (s *Syncer) syncSelected(ctx context.Context, c *imapclient.Client, f cache
 		res.method = "UID list + FLAGS CHANGEDSINCE"
 	}
 
+	// The count now, not at SELECT: a sync can run again on the same
+	// selection (see syncInbox), after mail arrived.
+	n := sel.NumMessages
+	if mb := c.Mailbox(); mb != nil {
+		n = mb.NumMessages
+	}
 	var all []*imapclient.FetchMessageBuffer
-	if sel.NumMessages > 0 {
+	if n > 0 {
 		err = do(c, "fetch uids", func() (err error) {
+			// MODSEQ with the flags, so they don't overwrite newer ones the
+			// INBOX connection stored meanwhile (see cache.DB.SetFlags).
 			all, err = c.Fetch(imap.SeqSet{{Start: 1, Stop: 0}},
-				&imap.FetchOptions{UID: true, Flags: !cheap}).Collect()
+				&imap.FetchOptions{UID: true, Flags: !cheap, ModSeq: !cheap && condstore}).Collect()
 			return err
 		})
 		if err != nil {
@@ -109,7 +117,7 @@ func (s *Syncer) syncSelected(ctx context.Context, c *imapclient.Client, f cache
 		for _, m := range all {
 			prev, ok := old[uint32(m.UID)]
 			if cur := flagStrings(m.Flags); ok && !slices.Equal(prev, sortedCompact(cur)) {
-				updates = append(updates, cache.FlagUpdate{UID: uint32(m.UID), Flags: cur})
+				updates = append(updates, cache.FlagUpdate{UID: uint32(m.UID), Flags: cur, ModSeq: m.ModSeq})
 			}
 		}
 	}

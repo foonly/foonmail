@@ -48,9 +48,12 @@ func (l *live) lastUID() uint32 {
 func (s *Syncer) inboxSession(ctx context.Context, wake <-chan struct{}) error {
 	events := make(chan serverEvent, 1024)
 	overflow := make(chan struct{}, 1)
-	var liveReady atomic.Bool
+	// Until the first sync is done there is no live state to apply events
+	// to, so they are dropped, and missed notes that some were.
+	var liveReady, missed atomic.Bool
 	push := func(ev serverEvent) {
 		if !liveReady.Load() {
+			missed.Store(true)
 			return
 		}
 		select {
@@ -62,7 +65,7 @@ func (s *Syncer) inboxSession(ctx context.Context, wake <-chan struct{}) error {
 			}
 		}
 	}
-	c, err := s.connect(ctx, &imapclient.UnilateralDataHandler{
+	c, err := s.connect(ctx, wake, &imapclient.UnilateralDataHandler{
 		Expunge: func(seq uint32) { push(serverEvent{kind: evExpunge, n: seq}) },
 		Mailbox: func(d *imapclient.UnilateralDataMailbox) {
 			if d.NumMessages != nil {
@@ -92,11 +95,10 @@ func (s *Syncer) inboxSession(ctx context.Context, wake <-chan struct{}) error {
 	}
 	s.setBaseline(sel)
 	start := time.Now()
-	res, err := s.syncSelected(ctx, c, folder, sel, condstore)
+	res, err := s.syncInbox(ctx, c, folder, sel, condstore, &liveReady, &missed, events)
 	if err != nil {
 		return err
 	}
-	liveReady.Store(true)
 	s.log.Info("INBOX synced", "messages", len(res.uids), "new", len(res.added), "gone", len(res.removed),
 		"flag_changes", res.flagChanges, "ms", since(start), "method", res.method)
 	s.notifyNew(res.added)
@@ -110,6 +112,46 @@ func (s *Syncer) inboxSession(ctx context.Context, wake <-chan struct{}) error {
 	l := &live{folder: folder, uids: res.uids, modseq: sel.HighestModSeq}
 	l.folder.UIDValidity = sel.UIDValidity
 	return s.idleLoop(ctx, c, wake, events, overflow, l, condstore)
+}
+
+// maxInboxSyncs bounds how often syncInbox starts over before giving up and
+// reconnecting.
+const maxInboxSyncs = 3
+
+// syncInbox syncs the selected INBOX and turns on live events. The server
+// may send EXISTS, EXPUNGE or FETCH while the sync runs, such as EXPUNGE
+// during the UID FETCH of new messages. Those are dropped, since there are no
+// sequence numbers yet to apply them to, and the UID list the sync got may
+// then be off: one stale UID shifts every later EXPUNGE onto the wrong
+// message. So if any were missed, it syncs again; this time the full UID
+// FETCH already reflects them (a server can't send EXPUNGE during FETCH),
+// and what comes after it is buffered and applied on top.
+func (s *Syncer) syncInbox(ctx context.Context, c *imapclient.Client, folder cache.Folder, sel *imap.SelectData,
+	condstore bool, liveReady, missed *atomic.Bool, events chan serverEvent) (syncResult, error) {
+	for i := 0; ; i++ {
+		res, err := s.syncSelected(ctx, c, folder, sel, condstore)
+		if err != nil {
+			return res, err
+		}
+		liveReady.Store(true)
+		if !missed.Swap(false) {
+			return res, nil
+		}
+		if i+1 == maxInboxSyncs {
+			return res, errors.New("INBOX kept changing during the first sync")
+		}
+		s.log.Info("INBOX changed during the first sync, syncing again")
+		liveReady.Store(false)
+		for len(events) > 0 {
+			<-events
+		}
+		// Also notify what this pass added; the next one won't see it as new.
+		s.notifyNew(res.added)
+		s.notifyFolder(folder.ID, res)
+		if folder, err = s.db.FolderByID(ctx, folder.ID); err != nil {
+			return res, err
+		}
+	}
 }
 
 func (s *Syncer) idleLoop(ctx context.Context, c *imapclient.Client, wake <-chan struct{},
@@ -197,6 +239,7 @@ func (s *Syncer) applyEvents(ctx context.Context, c *imapclient.Client, l *live,
 	var flagUpdates []cache.FlagUpdate
 	var removed []uint32
 	exists := -1
+	refresh, refreshSince := false, uint64(0)
 	flush := func() error {
 		if err := s.db.SetFlags(ctx, l.folder.ID, flagUpdates); err != nil {
 			return err
@@ -221,18 +264,19 @@ func (s *Syncer) applyEvents(ctx context.Context, c *imapclient.Client, l *live,
 			s.log.Debug("server: EXPUNGE", "seq", ev.n, "uid", uid)
 		case evFetch:
 			f := ev.fetch
-			uid := uint32(f.UID)
-			if uid == 0 {
-				if f.SeqNum == 0 || int(f.SeqNum) > len(l.uids) {
-					s.log.Warn("FETCH for unknown sequence number", "seq", f.SeqNum)
-					continue
+			s.log.Debug("server: FETCH", "seq", f.SeqNum, "uid", f.UID, "flags", flagStrings(f.Flags), "modseq", f.ModSeq)
+			if f.Flags == nil {
+				continue
+			}
+			if f.UID == 0 {
+				// Not mapped through l.uids: see refreshFlags.
+				if !refresh || f.ModSeq < refreshSince {
+					refreshSince = f.ModSeq
 				}
-				uid = l.uids[f.SeqNum-1]
+				refresh = true
+				continue
 			}
-			if f.Flags != nil {
-				flagUpdates = append(flagUpdates, cache.FlagUpdate{UID: uid, Flags: flagStrings(f.Flags), ModSeq: f.ModSeq})
-			}
-			s.log.Debug("server: FETCH", "seq", f.SeqNum, "uid", uid, "flags", flagStrings(f.Flags), "modseq", f.ModSeq)
+			flagUpdates = append(flagUpdates, cache.FlagUpdate{UID: uint32(f.UID), Flags: flagStrings(f.Flags), ModSeq: f.ModSeq})
 			l.modseq = max(l.modseq, f.ModSeq)
 		}
 	}
@@ -255,6 +299,13 @@ func (s *Syncer) applyEvents(ctx context.Context, c *imapclient.Client, l *live,
 	} else if exists >= 0 && exists < len(l.uids) {
 		s.log.Warn("EXISTS below the known message count", "exists", exists, "known", len(l.uids))
 	}
+	if refresh {
+		n, err := s.refreshFlags(ctx, c, l, refreshSince, condstore)
+		if err != nil {
+			return err
+		}
+		changed = changed || n > 0
+	}
 
 	if err := s.db.SaveSyncState(ctx, l.folder.ID, l.folder.UIDValidity, l.modseq, l.lastUID()+1); err != nil {
 		return err
@@ -264,6 +315,49 @@ func (s *Syncer) applyEvents(ctx context.Context, c *imapclient.Client, l *live,
 	}
 	s.notifyUnread(ctx, l.folder.ID)
 	return nil
+}
+
+// refreshFlags fetches flags by UID after unsolicited FETCH responses that
+// carried only a sequence number, and reports how many changed. Those
+// aren't mapped through l.uids: go-imap hands each FETCH to its handler on
+// a goroutine of its own, while EXPUNGE is handled in order, so a FETCH can
+// reach the events channel after an EXPUNGE the server sent after it, and
+// its sequence number then points at the next message. ("* 3 FETCH (FLAGS
+// (\Deleted))" then "* 3 EXPUNGE", as a client deleting a message sends,
+// would mark its neighbour.) since is the lowest MODSEQ among them; with
+// CONDSTORE only what changed from there is fetched, else every flag.
+func (s *Syncer) refreshFlags(ctx context.Context, c *imapclient.Client, l *live, since uint64,
+	condstore bool) (int, error) {
+	if mb := c.Mailbox(); mb == nil || mb.NumMessages == 0 {
+		return 0, nil
+	}
+	opts := &imap.FetchOptions{UID: true, Flags: true, ModSeq: condstore}
+	if condstore && since > 1 {
+		opts.ChangedSince = since - 1
+	}
+	var bufs []*imapclient.FetchMessageBuffer
+	if err := do(c, "fetch flags", func() (err error) {
+		bufs, err = c.Fetch(imap.SeqSet{{Start: 1, Stop: 0}}, opts).Collect()
+		return err
+	}); err != nil {
+		return 0, err
+	}
+	old, err := s.db.Flags(ctx, l.folder.ID)
+	if err != nil {
+		return 0, err
+	}
+	var updates []cache.FlagUpdate
+	for _, b := range bufs {
+		if b.UID == 0 {
+			continue
+		}
+		l.modseq = max(l.modseq, b.ModSeq)
+		cur := flagStrings(b.Flags)
+		if prev, ok := old[uint32(b.UID)]; ok && !slices.Equal(prev, sortedCompact(cur)) {
+			updates = append(updates, cache.FlagUpdate{UID: uint32(b.UID), Flags: cur, ModSeq: b.ModSeq})
+		}
+	}
+	return len(updates), s.db.SetFlags(ctx, l.folder.ID, updates)
 }
 
 // fetchNew fetches messages after the last known UID.

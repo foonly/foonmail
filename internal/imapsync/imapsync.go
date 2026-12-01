@@ -219,11 +219,41 @@ func (s *Syncer) notify(e Event) {
 	}
 }
 
-// connect dials and logs in.
-func (s *Syncer) connect(ctx context.Context, handler *imapclient.UnilateralDataHandler) (*imapclient.Client, error) {
+// connect dials and logs in. A value on wake (nil: none) gives up on it
+// with errWoken: a connection attempt made on a network that isn't really
+// up yet, such as behind a captive portal, can hang until dialTimeout.
+func (s *Syncer) connect(ctx context.Context, wake <-chan struct{},
+	handler *imapclient.UnilateralDataHandler) (*imapclient.Client, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if wake == nil {
+		return s.dialAndLogin(ctx, handler)
+	}
+	wctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		select {
+		case <-wake:
+			cancel(errWoken)
+		case <-stop:
+		}
+	}()
+	c, err := s.dialAndLogin(wctx, handler)
+	close(stop)
+	<-stopped
+	if context.Cause(wctx) == errWoken {
+		if c != nil {
+			c.Close()
+		}
+		return nil, errWoken
+	}
+	return c, err
+}
+
+func (s *Syncer) dialAndLogin(ctx context.Context, handler *imapclient.UnilateralDataHandler) (*imapclient.Client, error) {
 	opts := &imapclient.Options{
 		Dialer:                &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second},
 		UnilateralDataHandler: handler,
@@ -275,7 +305,14 @@ func closeOnCancel(ctx context.Context, c *imapclient.Client) (stop func()) {
 	}
 }
 
+// dialTimeout bounds connecting, TLS and, with STARTTLS, the greeting. A
+// server or middlebox that accepts the connection and then says nothing
+// would otherwise hold the session until shutdown. (Login has do's timeout.)
+var dialTimeout = 30 * time.Second
+
 func dialServer(ctx context.Context, srv config.Server, opts *imapclient.Options) (*imapclient.Client, error) {
+	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
+	defer cancel()
 	rawConn, err := opts.Dialer.DialContext(ctx, "tcp", srv.Address())
 	if err != nil {
 		return nil, err

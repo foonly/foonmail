@@ -25,7 +25,7 @@ var specialUseAttrs = []imap.MailboxAttr{
 // polls, and prefetches the bodies of the newest INBOX messages when it has
 // nothing else to do.
 func (s *Syncer) folderSession(ctx context.Context, wake <-chan struct{}) error {
-	c, err := s.connect(ctx, nil)
+	c, err := s.connect(ctx, wake, nil)
 	if err != nil {
 		return err
 	}

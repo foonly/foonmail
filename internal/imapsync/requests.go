@@ -435,10 +435,10 @@ func (s *Syncer) MoveMessages(ctx context.Context, folderID int64, uids []uint32
 	return s.request(ctx, request{kind: reqMove, folderID: folderID, uids: uids, dest: dest}).err
 }
 
-// moveMessages MOVEs messages from the selected folder (go-imap falls back
-// to COPY, \Deleted and EXPUNGE without MOVE), then syncs the destination
-// before forgetting the source copies, so the cached message, body
-// included, carries over instead of being dropped and fetched again.
+// moveMessages MOVEs messages from the selected folder (see move for
+// servers without MOVE), then syncs the destination before forgetting the
+// source copies, so the cached message, body included, carries over
+// instead of being dropped and fetched again.
 func (s *Syncer) moveMessages(ctx context.Context, c *imapclient.Client, f cache.Folder, req request, condstore bool) error {
 	dest, err := s.db.FolderByID(ctx, req.dest)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && dest.AccountID != s.accountID) {
@@ -473,10 +473,8 @@ func (s *Syncer) moveMessages(ctx context.Context, c *imapclient.Client, f cache
 		}
 	}
 
-	if err := do(c, "move to "+dest.Name, func() error {
-		_, err := c.Move(imap.UIDSetNum(toUIDs(req.uids)...), dest.Name).Wait()
-		return err
-	}); err != nil {
+	expunged, err := s.move(ctx, c, f, dest.Name, req.uids)
+	if err != nil {
 		return err
 	}
 	s.log.Info("moved", "from", f.Name, "to", dest.Name, "count", len(req.uids))
@@ -505,10 +503,61 @@ func (s *Syncer) moveMessages(ctx context.Context, c *imapclient.Client, f cache
 			return err
 		}
 	}
-	if err := s.db.RemoveUIDs(ctx, f.ID, req.uids); err != nil {
-		return err
+	if expunged {
+		if err := s.db.RemoveUIDs(ctx, f.ID, req.uids); err != nil {
+			return err
+		}
 	}
 	s.notifyFolder(dest.ID, res)
 	s.notify(FolderChanged{Account: s.acct.Name, FolderID: f.ID})
 	return nil
+}
+
+// move moves messages out of the selected folder f and reports whether
+// they are gone from it. With MOVE that is one command. go-imap's own
+// fallback without it pipelines COPY, STORE \Deleted and EXPUNGE, so a COPY
+// that fails (over quota, the folder gone) still deletes the originals, and
+// without UIDPLUS its plain EXPUNGE also removes whatever else in the folder
+// is marked \Deleted. So here COPY has to succeed first, and the originals
+// are expunged only with UID EXPUNGE; without UIDPLUS they are left marked
+// \Deleted, as deleteMessages does.
+func (s *Syncer) move(ctx context.Context, c *imapclient.Client, f cache.Folder, dest string,
+	uids []uint32) (expunged bool, err error) {
+	set := imap.UIDSetNum(toUIDs(uids)...)
+	caps := c.Caps()
+	if caps.Has(imap.CapMove) {
+		err := do(c, "move to "+dest, func() error {
+			_, err := c.Move(set, dest).Wait()
+			return err
+		})
+		return err == nil, err
+	}
+	if err := do(c, "copy to "+dest, func() error {
+		_, err := c.Copy(set, dest).Wait()
+		return err
+	}); err != nil {
+		return false, err
+	}
+	var bufs []*imapclient.FetchMessageBuffer
+	if err := do(c, "mark deleted", func() (err error) {
+		bufs, err = c.Store(set, &imap.StoreFlags{Op: imap.StoreFlagsAdd, Flags: []imap.Flag{imap.FlagDeleted}}, nil).Collect()
+		return err
+	}); err != nil {
+		return false, err
+	}
+	if !caps.Has(imap.CapUIDPlus) {
+		s.log.Warn("no MOVE or UIDPLUS: messages copied and marked deleted but not expunged",
+			"folder", f.Name, "uids", uids)
+		var updates []cache.FlagUpdate
+		for _, b := range bufs {
+			if b.UID != 0 && b.Flags != nil {
+				updates = append(updates, cache.FlagUpdate{UID: uint32(b.UID), Flags: flagStrings(b.Flags), ModSeq: b.ModSeq})
+			}
+		}
+		return false, s.db.SetFlags(ctx, f.ID, updates)
+	}
+	if err := do(c, "expunge", func() error { return c.UIDExpunge(set).Close() }); err != nil {
+		return false, err
+	}
+	return true, nil
 }

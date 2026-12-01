@@ -46,6 +46,12 @@ type env struct {
 
 func newEnv(t *testing.T, folders ...string) *env {
 	t.Helper()
+	return newEnvCaps(t, imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapIMAP4rev2: {}}, folders...)
+}
+
+// newEnvCaps is newEnv with a server that announces caps.
+func newEnvCaps(t *testing.T, caps imap.CapSet, folders ...string) *env {
+	t.Helper()
 	mem := imapmemserver.New()
 	user := imapmemserver.NewUser("u", "p")
 	for _, f := range append([]string{"INBOX"}, folders...) {
@@ -56,7 +62,7 @@ func newEnv(t *testing.T, folders ...string) *env {
 		NewSession: func(*imapserver.Conn) (imapserver.Session, *imapserver.GreetingData, error) {
 			return mem.NewSession(), nil, nil
 		},
-		Caps:         imap.CapSet{imap.CapIMAP4rev1: {}, imap.CapIMAP4rev2: {}},
+		Caps:         caps,
 		InsecureAuth: true,
 		Logger:       log.New(io.Discard, "", 0),
 	})
@@ -933,6 +939,9 @@ func TestSearchSkipsAFolderThatDoesNotAnswer(t *testing.T) {
 		_, sent := e.folder("Sent")
 		return archive && sent
 	})
+	// Search has a connection of its own. Stop syncing, or a folder poll
+	// can drop Vanished from the cache before the search lists it.
+	e.stop()
 	// Gone on the server but still in the cache: SELECT fails.
 	if _, err := e.db.EnsureFolder(context.Background(), e.syncer.AccountID(), "Vanished"); err != nil {
 		t.Fatal(err)
@@ -1119,5 +1128,254 @@ func TestShutdownDoesNotWaitOnADeadServer(t *testing.T) {
 	case <-e.done:
 	case <-time.After(shutdownGrace + 3*time.Second):
 		t.Fatalf("Run still running %s after cancel", time.Since(start).Round(time.Millisecond))
+	}
+}
+
+// serverUIDs lists a mailbox's UIDs and flags on the server.
+func (e *env) serverUIDs(mailbox string) map[uint32][]imap.Flag {
+	e.t.Helper()
+	e.phoneSelect(mailbox)
+	msgs, err := e.phone.Fetch(imap.SeqSet{{Start: 1, Stop: 0}}, &imap.FetchOptions{UID: true, Flags: true}).Collect()
+	if err != nil && !strings.Contains(err.Error(), "No messages") {
+		e.t.Fatal(err)
+	}
+	out := map[uint32][]imap.Flag{}
+	for _, m := range msgs {
+		out[uint32(m.UID)] = m.Flags
+	}
+	return out
+}
+
+// Without MOVE, a move is COPY, then STORE \Deleted and UID EXPUNGE of just
+// the moved messages, and only once the COPY worked: go-imap's own fallback
+// pipelines all three and expunges with a plain EXPUNGE.
+func TestMoveWithoutMoveCapability(t *testing.T) {
+	for _, uidplus := range []bool{true, false} {
+		t.Run(fmt.Sprintf("uidplus=%v", uidplus), func(t *testing.T) {
+			caps := imap.CapSet{imap.CapIMAP4rev1: {}}
+			if uidplus {
+				caps[imap.CapUIDPlus] = struct{}{}
+			}
+			e := newEnvCaps(t, caps, "Archive", "Gone")
+			e.appendTo("INBOX", "marked elsewhere")
+			e.appendTo("INBOX", "move me")
+			e.appendTo("INBOX", "stay")
+			// Another client marked 1 \Deleted without expunging it.
+			e.phoneSelect("INBOX")
+			if err := e.phone.Store(imap.UIDSetNum(1), &imap.StoreFlags{Op: imap.StoreFlagsAdd,
+				Flags: []imap.Flag{imap.FlagDeleted}}, nil).Close(); err != nil {
+				t.Fatal(err)
+			}
+			e.start()
+			defer e.stop()
+			e.eventually("INBOX synced", func() bool { return len(e.uids("INBOX")) == 3 })
+			e.eventually("folders listed", func() bool { _, ok := e.folder("Gone"); return ok })
+			inbox, _ := e.folder("INBOX")
+			archive, _ := e.folder("Archive")
+			gone, _ := e.folder("Gone")
+
+			// A COPY that fails leaves the source alone.
+			if err := e.phone.Delete("Gone").Wait(); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.syncer.MoveMessages(reqCtx(t), inbox.ID, []uint32{2}, gone.ID); err == nil {
+				t.Error("move to a folder gone from the server: no error")
+			}
+			if got := e.serverUIDs("INBOX"); len(got) != 3 || slices.Contains(got[2], imap.FlagDeleted) {
+				t.Fatalf("server INBOX after a failed move: %v", got)
+			}
+
+			if err := e.syncer.MoveMessages(reqCtx(t), inbox.ID, []uint32{2}, archive.ID); err != nil {
+				t.Fatal(err)
+			}
+			if got := e.serverUIDs("Archive"); len(got) != 1 {
+				t.Errorf("server Archive after the move: %v", got)
+			}
+			got := e.serverUIDs("INBOX")
+			if _, ok := got[1]; !ok {
+				t.Errorf("message 1, marked \\Deleted elsewhere, was expunged: %v", got)
+			}
+			if _, ok := got[3]; !ok {
+				t.Errorf("message 3 is gone: %v", got)
+			}
+			if uidplus {
+				if _, ok := got[2]; ok {
+					t.Errorf("moved message still in INBOX: %v", got)
+				}
+				e.eventually("INBOX without it", func() bool { return !slices.Contains(e.uids("INBOX"), 2) })
+			} else if !slices.Contains(got[2], imap.FlagDeleted) {
+				t.Errorf("without UIDPLUS the moved message should be left marked \\Deleted: %v", got)
+			}
+		})
+	}
+}
+
+// hookConn calls before once, just before the client first sends a line
+// containing match.
+type hookConn struct {
+	net.Conn
+	match  string
+	before func()
+	once   *sync.Once
+}
+
+func (c hookConn) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte(c.match)) {
+		c.once.Do(c.before)
+	}
+	return c.Conn.Write(p)
+}
+
+// An EXPUNGE that arrives while the first INBOX sync fetches new messages
+// can't be applied yet. Dropping it left a stale UID in the live state, and
+// every later EXPUNGE then removed the wrong message from the cache.
+func TestExpungeDuringFirstSync(t *testing.T) {
+	e := newEnv(t)
+	for i := 1; i <= 5; i++ {
+		e.appendTo("INBOX", fmt.Sprintf("message %d", i))
+	}
+	var once sync.Once
+	e.syncer.opts.Dial = func(srv config.Server, opts *imapclient.Options) (*imapclient.Client, error) {
+		conn, err := net.Dial("tcp", srv.Address())
+		if err != nil {
+			return nil, err
+		}
+		if opts.UnilateralDataHandler != nil { // the INBOX connection
+			conn = hookConn{conn, "UID FETCH", func() { e.delete("INBOX", 2) }, &once}
+		}
+		return imapclient.New(conn, opts), nil
+	}
+	e.start()
+	defer e.stop()
+	e.eventually("INBOX synced", func() bool { return slices.Equal(e.uids("INBOX"), []uint32{1, 3, 4, 5}) })
+	e.eventually("online", func() bool {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		return slices.ContainsFunc(e.events, func(ev Event) bool { c, ok := ev.(ConnectionChanged); return ok && c.Online })
+	})
+
+	e.delete("INBOX", 4)
+	e.eventually("the right message expunged", func() bool { return slices.Equal(e.uids("INBOX"), []uint32{1, 3, 5}) })
+}
+
+// go-imap delivers an unsolicited FETCH on a goroutine of its own and EXPUNGE
+// in order, so "* 3 FETCH (FLAGS (\Deleted \Seen))" then "* 3 EXPUNGE" can
+// reach applyEvents the other way round. The FETCH's sequence number must
+// not then be mapped onto the message after the expunged one.
+func TestFlagFetchAfterExpungeHitsNoNeighbour(t *testing.T) {
+	e := newEnv(t)
+	for i := 1; i <= 5; i++ {
+		e.appendTo("INBOX", fmt.Sprintf("message %d", i))
+	}
+	ctx := context.Background()
+	c := e.client()
+	sel, err := c.Select("INBOX", nil).Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	folder, err := e.db.EnsureFolder(ctx, e.syncer.accountID, "INBOX")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.syncer.syncSelected(ctx, c, folder, sel, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l := &live{folder: folder, uids: res.uids}
+	l.folder.UIDValidity = sel.UIDValidity
+
+	e.delete("INBOX", 3)
+	if err := c.Noop().Wait(); err != nil { // hear of it
+		t.Fatal(err)
+	}
+	batch := []serverEvent{
+		{kind: evExpunge, n: 3},
+		{kind: evFetch, fetch: &imapclient.FetchMessageBuffer{SeqNum: 3,
+			Flags: []imap.Flag{imap.FlagDeleted, imap.FlagSeen}}},
+	}
+	if err := e.syncer.applyEvents(ctx, c, l, batch, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.uids("INBOX"); !slices.Equal(got, []uint32{1, 2, 4, 5}) {
+		t.Errorf("INBOX = %v", got)
+	}
+	flags, _ := e.db.Flags(ctx, folder.ID)
+	if len(flags[4]) != 0 {
+		t.Errorf("message 4 got the expunged message's flags: %v", flags[4])
+	}
+}
+
+// silentServer accepts connections and never says anything, like a captive
+// portal or a broken middlebox.
+func silentServer(t *testing.T) config.Server {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var conns []net.Conn
+	var mu sync.Mutex
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			conns = append(conns, c)
+			mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range conns {
+			c.Close()
+		}
+	})
+	host, port, _ := net.SplitHostPort(ln.Addr().String())
+	p, _ := strconv.Atoi(port)
+	return config.Server{Host: host, Port: p, Username: "u", Security: config.SecurityTLS}
+}
+
+func TestConnectToASilentServer(t *testing.T) {
+	for _, sec := range []config.Security{config.SecurityTLS, config.SecurityStartTLS} {
+		t.Run(string(sec), func(t *testing.T) {
+			e := newEnv(t)
+			e.syncer.opts.Dial = nil
+			e.syncer.acct.IMAP = silentServer(t)
+			e.syncer.acct.IMAP.Security = sec
+
+			// Gives up after dialTimeout.
+			defer func(d time.Duration) { dialTimeout = d }(dialTimeout)
+			dialTimeout = 200 * time.Millisecond
+			start := time.Now()
+			if _, err := e.syncer.connect(context.Background(), nil, nil); err == nil {
+				t.Fatal("connected to a server that says nothing")
+			}
+			if d := time.Since(start); d > 3*time.Second {
+				t.Errorf("gave up after %s", d)
+			}
+
+			// And at once when woken.
+			dialTimeout = time.Minute
+			wake := make(chan struct{}, 1)
+			done := make(chan error, 1)
+			go func() {
+				_, err := e.syncer.connect(context.Background(), wake, nil)
+				done <- err
+			}()
+			time.Sleep(50 * time.Millisecond)
+			wake <- struct{}{}
+			select {
+			case err := <-done:
+				if !errors.Is(err, errWoken) {
+					t.Errorf("err = %v, want errWoken", err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("connect ignored the wake")
+			}
+		})
 	}
 }
