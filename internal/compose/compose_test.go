@@ -1,6 +1,7 @@
 package compose
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -353,5 +354,50 @@ func TestEditorFileSanitizesNewlines(t *testing.T) {
 	}
 	if parsed.Bcc != "" {
 		t.Errorf("newline in Subject injected Bcc: %q", parsed.Bcc)
+	}
+}
+
+func TestLongHeadersFolded(t *testing.T) {
+	var to []string
+	for i := range 40 {
+		to = append(to, fmt.Sprintf("Person Number%d <person.number%d@example.com>", i, i))
+	}
+	to = append(to, `"Mäkelä, Liisa" <liisa@example.com>`)
+	subject := strings.Repeat("Hyvää päivää ", 20)
+	raw, err := Build(&Draft{From: "Kim <me@example.org>", To: strings.Join(to, ", "), Subject: subject, Body: "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	head, _, _ := strings.Cut(string(raw), "\r\n\r\n")
+	// Lines stay near foldWidth; one encoded word (75 at most) may follow
+	// the field name.
+	for _, l := range strings.Split(head, "\r\n") {
+		if len(l) > 100 {
+			t.Errorf("header line of %d characters: %q", len(l), l)
+		}
+	}
+	m, err := render.Render(raw, render.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Subject != strings.TrimSpace(subject) && m.Subject != subject {
+		t.Errorf("subject = %q", m.Subject)
+	}
+	if len(m.To) != 41 || m.To[40].Name != "Mäkelä, Liisa" || m.To[39].Addr != "person.number39@example.com" {
+		t.Errorf("To = %v", m.To)
+	}
+
+	// A long address field that doesn't parse comes back from a draft whole.
+	typo := strings.Repeat("someone@example.com ", 10) + "@@"
+	raw, err = BuildDraft(&Draft{From: "Kim <me@example.org>", To: typo})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := FromMessage(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.To != strings.TrimSpace(typo) {
+		t.Errorf("draft To = %q", d.To)
 	}
 }

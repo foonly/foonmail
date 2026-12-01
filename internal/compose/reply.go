@@ -279,10 +279,17 @@ func FromMessage(raw []byte) (*Draft, error) {
 func draftHeader(raw []byte, key string) string {
 	head, _, _ := strings.Cut(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n\n")
 	prefix := strings.ToLower(key) + ":"
-	for _, line := range strings.Split(head, "\n") {
+	lines := strings.Split(head, "\n")
+	for i, line := range lines {
 		if strings.HasPrefix(strings.ToLower(line), prefix) {
-			v := strings.TrimSpace(line[len(prefix):])
-			return hdr.Decode(v)
+			v := line[len(prefix):]
+			for _, more := range lines[i+1:] { // folded onto continuation lines
+				if more == "" || (more[0] != ' ' && more[0] != '\t') {
+					break
+				}
+				v += more
+			}
+			return hdr.Decode(strings.TrimSpace(v))
 		}
 	}
 	return ""

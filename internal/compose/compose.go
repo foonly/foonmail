@@ -78,7 +78,8 @@ func build(d *Draft, strict bool) ([]byte, error) {
 	}
 	var buf bytes.Buffer
 	header := func(k, v string) { fmt.Fprintf(&buf, "%s: %s\r\n", k, v) }
-	header("From", from.String())
+	folded := func(k, v string) { buf.WriteString(fold(k, v)) }
+	folded("From", from.String())
 	nrcpt := 0
 	for _, f := range []struct{ key, value string }{{"To", d.To}, {"Cc", d.Cc}, {"Bcc", d.Bcc}} {
 		if strings.TrimSpace(f.value) == "" {
@@ -93,12 +94,12 @@ func build(d *Draft, strict bool) ([]byte, error) {
 			return nil, fmt.Errorf("%s: %w", f.key, err)
 		}
 		nrcpt += len(list)
-		header(f.key, joinAddresses(list))
+		folded(f.key, joinAddresses(list))
 	}
 	if nrcpt == 0 && strict {
 		return nil, errors.New("there are no recipients")
 	}
-	header("Subject", mime.QEncoding.Encode("utf-8", d.Subject))
+	folded("Subject", mime.QEncoding.Encode("utf-8", d.Subject))
 	if d.InReplyTo != "" {
 		if !validMsgID(d.InReplyTo) {
 			return nil, errors.New("In-Reply-To: invalid message ID")
@@ -188,6 +189,30 @@ func build(d *Draft, strict bool) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// foldWidth is the line length header fields are folded at, as RFC 5322
+// recommends; lines over 998 characters are refused by some servers.
+const foldWidth = 78
+
+// fold writes a header field, breaking it onto continuation lines at the
+// spaces in value. Unfolding only removes the line breaks, so the value
+// reads the same: between the encoded words of a subject, between the
+// addresses of a list. A word longer than a line stays whole.
+func fold(key, value string) string {
+	var b strings.Builder
+	b.WriteString(key + ":")
+	n := len(key) + 1
+	for i, w := range strings.Split(value, " ") {
+		if i > 0 && w != "" && n+1+len(w) > foldWidth {
+			b.WriteString("\r\n")
+			n = 0
+		}
+		b.WriteString(" " + w)
+		n += 1 + len(w)
+	}
+	b.WriteString("\r\n")
+	return b.String()
+}
+
 func joinAddresses(as []*mail.Address) string {
 	s := make([]string, len(as))
 	for i, a := range as {
@@ -275,7 +300,7 @@ func BuildDraft(d *Draft) ([]byte, error) {
 	var extra bytes.Buffer
 	for _, k := range keep {
 		key, value, _ := strings.Cut(k, ": ")
-		fmt.Fprintf(&extra, "X-Foonmail-Draft-%s: %s\r\n", key, mime.QEncoding.Encode("utf-8", value))
+		extra.WriteString(fold("X-Foonmail-Draft-"+key, mime.QEncoding.Encode("utf-8", value)))
 	}
 	return append(extra.Bytes(), raw...), nil
 }
