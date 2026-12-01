@@ -435,13 +435,17 @@ type FlagUpdate struct {
 }
 
 // SetFlags updates flags. Unknown UIDs are ignored: a message must be added
-// before its flags can change.
+// before its flags can change. An update with a MODSEQ older than the one
+// stored is ignored too: two connections can sync the same folder, and the
+// slower one's flags would otherwise overwrite newer ones. One without a
+// MODSEQ (0, no CONDSTORE) always applies.
 func (d *DB) SetFlags(ctx context.Context, folderID int64, updates []FlagUpdate) error {
 	return d.tx(ctx, func(tx *sql.Tx) error {
 		for _, u := range updates {
 			if _, err := tx.ExecContext(ctx,
-				`UPDATE locations SET flags = ?, modseq = max(modseq, ?) WHERE folder_id = ? AND uid = ?`,
-				joinFlags(u.Flags), u.ModSeq, folderID, u.UID); err != nil {
+				`UPDATE locations SET flags = ?, modseq = max(modseq, ?)
+				 WHERE folder_id = ? AND uid = ? AND (? = 0 OR modseq <= ?)`,
+				joinFlags(u.Flags), u.ModSeq, folderID, u.UID, u.ModSeq, u.ModSeq); err != nil {
 				return err
 			}
 		}

@@ -222,6 +222,29 @@ func TestAddListAndFlags(t *testing.T) {
 	if _, ok := flags[999]; ok {
 		t.Error("SetFlags created an unknown UID")
 	}
+
+	// Flags older than the stored MODSEQ, such as from a slower connection
+	// syncing the same folder, don't overwrite newer ones; without a MODSEQ
+	// they always apply.
+	must := func(updates ...FlagUpdate) {
+		t.Helper()
+		if err := f.db.SetFlags(ctx, f.inbox.ID, updates); err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(FlagUpdate{UID: 10, Flags: []string{`\Seen`}, ModSeq: 9})
+	must(FlagUpdate{UID: 10, Flags: nil, ModSeq: 8})
+	if flags := get(f.db.Flags(ctx, f.inbox.ID)); !slices.Equal(flags[10], []string{`\Seen`}) {
+		t.Errorf("older MODSEQ overwrote newer flags: %v", flags[10])
+	}
+	must(FlagUpdate{UID: 10, Flags: []string{`\Flagged`}, ModSeq: 9})
+	if flags := get(f.db.Flags(ctx, f.inbox.ID)); !slices.Equal(flags[10], []string{`\Flagged`}) {
+		t.Errorf("same MODSEQ not applied: %v", flags[10])
+	}
+	must(FlagUpdate{UID: 10, Flags: nil})
+	if flags := get(f.db.Flags(ctx, f.inbox.ID)); len(flags[10]) != 0 {
+		t.Errorf("update without MODSEQ not applied: %v", flags[10])
+	}
 }
 
 func TestSameMessageInTwoFolders(t *testing.T) {
@@ -403,18 +426,18 @@ func TestSearch(t *testing.T) {
 		words  []string
 		want   []uint32
 	}{
-		{f.inbox.ID, []string{"kahv"}, []uint32{1}},             // prefix, current folder only
-		{0, []string{"kahv"}, []uint32{1, 9}},                   // all folders
-		{0, []string{"kahv", "bob"}, []uint32{1, 9}},            // subject and sender
-		{0, []string{"kahv", "arkisto"}, []uint32{9}},           // AND
-		{0, []string{"käsi"}, []uint32{2}},                      // ä kept distinct from a
-		{0, []string{"kasi"}, []uint32{3}},                      //
-		{0, []string{"mäkelä"}, []uint32{2}},                    // sender name
+		{f.inbox.ID, []string{"kahv"}, []uint32{1}},          // prefix, current folder only
+		{0, []string{"kahv"}, []uint32{1, 9}},                // all folders
+		{0, []string{"kahv", "bob"}, []uint32{1, 9}},         // subject and sender
+		{0, []string{"kahv", "arkisto"}, []uint32{9}},        // AND
+		{0, []string{"käsi"}, []uint32{2}},                   // ä kept distinct from a
+		{0, []string{"kasi"}, []uint32{3}},                   //
+		{0, []string{"mäkelä"}, []uint32{2}},                 // sender name
 		{0, []string{"me@example"}, []uint32{1, 2, 3, 4, 9}}, // recipients
-		{0, []string{`"and"`}, []uint32{4}},                     // quotes are searched literally
-		{0, []string{"OR"}, []uint32{4}},                        // FTS keywords are plain words
-		{0, []string{"NEAR(x)"}, []uint32{4}},                   //
-		{0, []string{"  "}, nil},                                // nothing to search
+		{0, []string{`"and"`}, []uint32{4}},                  // quotes are searched literally
+		{0, []string{"OR"}, []uint32{4}},                     // FTS keywords are plain words
+		{0, []string{"NEAR(x)"}, []uint32{4}},                //
+		{0, []string{"  "}, nil},                             // nothing to search
 	}
 	for _, c := range cases {
 		if got := uids(c.folder, c.words...); !slices.Equal(got, c.want) {

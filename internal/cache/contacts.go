@@ -35,15 +35,29 @@ func parseList(s string) []Address {
 	return out
 }
 
+// sentFolders selects the ids of an account's Sent folders (its parameter
+// is the account id): the one flagged \Sent or, on a server without
+// special-use flags, one with a usual name.
+const sentFolders = `
+	SELECT id FROM folders WHERE account_id = ? AND (special_use = '\Sent' OR (
+		NOT EXISTS (SELECT 1 FROM folders s WHERE s.account_id = folders.account_id AND s.special_use = '\Sent')
+		AND lower(name) IN ('sent', 'sent items', 'sent messages', 'sent mail', 'inbox.sent', 'inbox/sent')))`
+
 // Correspondents lists everyone in an account's cached mail: the
-// recipients of messages from one of own (your addresses) and the senders
-// of the rest, excluding yourself. Each keeps the latest name seen with
-// the address.
+// recipients of messages from one of own (your addresses) that are in the
+// Sent folder, and the senders of the rest, excluding yourself. Each keeps
+// the latest name seen with the address.
+//
+// Mail from you counts only from Sent: anyone can put your address in
+// From, and a forged message in the inbox mustn't make its recipients
+// look like people you write to.
 func (d *DB) Correspondents(ctx context.Context, accountID int64, own []string) ([]Correspondent, error) {
 	mine := func(addr string) bool { return config.IsOwn(own, addr) }
 	rows, err := d.db.QueryContext(ctx, `
-		SELECT from_name, from_addr, to_list, cc_list, date FROM messages
-		WHERE account_id = ? ORDER BY date`, accountID)
+		SELECT m.from_name, m.from_addr, m.to_list, m.cc_list, m.date,
+		       EXISTS (SELECT 1 FROM locations l WHERE l.message_id = m.id AND l.folder_id IN (`+sentFolders+`))
+		FROM messages m
+		WHERE m.account_id = ? ORDER BY m.date`, accountID, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -76,11 +90,15 @@ func (d *DB) Correspondents(ctx context.Context, accountID int64, own []string) 
 	for rows.Next() {
 		var fromName, fromAddr, to, cc string
 		var date int64
-		if err := rows.Scan(&fromName, &fromAddr, &to, &cc, &date); err != nil {
+		var inSent bool
+		if err := rows.Scan(&fromName, &fromAddr, &to, &cc, &date, &inSent); err != nil {
 			return nil, err
 		}
 		when := time.Unix(date, 0)
 		if mine(fromAddr) {
+			if !inSent {
+				continue // claims to be from you, but you didn't send it from here
+			}
 			for _, a := range append(parseList(to), parseList(cc)...) {
 				note(a, when, true)
 			}
