@@ -104,6 +104,14 @@ func TestPasswordsChange(t *testing.T) {
 	if stored(t, tool.cfg, tool.cfg.Accounts[0].IMAP) != "new-pw" || stored(t, tool.cfg, tool.cfg.Accounts[1].IMAP) != "kept" {
 		t.Errorf("after -change home:\n%s", out)
 	}
+	// The name's case doesn't matter, as for the check that it exists.
+	tool.read = func(string) (string, error) { return "newer-pw", nil }
+	if err := tool.run(context.Background(), false, "HOME"); err != nil {
+		t.Fatalf("-change HOME: %v\n%s", err, out)
+	}
+	if stored(t, tool.cfg, tool.cfg.Accounts[0].IMAP) != "newer-pw" {
+		t.Errorf("after -change HOME:\n%s", out)
+	}
 	if err := tool.run(context.Background(), false, "nosuch"); err == nil {
 		t.Error("-change with an unknown account")
 	}

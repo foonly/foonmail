@@ -79,8 +79,12 @@ func readHidden(prompt string) (string, error) {
 }
 
 func (t *passwordTool) run(ctx context.Context, check bool, change string) error {
-	if change != "" && !hasAccount(t.cfg, change) {
-		return fmt.Errorf("no account named %q in the configuration", change)
+	if change != "" {
+		name, ok := accountNamed(t.cfg, change)
+		if !ok {
+			return fmt.Errorf("no account named %q in the configuration", change)
+		}
+		change = name
 	}
 	needs := secrets.Needs(t.cfg)
 	t.list(needs)
@@ -201,11 +205,13 @@ func (t *passwordTool) ask(ctx context.Context, n secrets.Need) (bool, error) {
 	return false, nil
 }
 
-func hasAccount(cfg *config.Config, name string) bool {
+// accountNamed finds an account by name, ignoring case, and returns its
+// name as configured.
+func accountNamed(cfg *config.Config, name string) (string, bool) {
 	for _, a := range cfg.Accounts {
 		if strings.EqualFold(a.Name, name) {
-			return true
+			return a.Name, true
 		}
 	}
-	return false
+	return "", false
 }
