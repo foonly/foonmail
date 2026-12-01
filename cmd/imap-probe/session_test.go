@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -121,7 +125,7 @@ func newTestProber(addr string, out *syncBuffer) *prober {
 	return &prober{
 		addr: addr, user: "u", pass: "p", mailbox: "INBOX",
 		check: time.Hour, out: log.New(out, "", 0),
-		dial: imapclient.DialInsecure,
+		dial: func(addr string) (net.Conn, error) { return net.Dial("tcp", addr) },
 	}
 }
 
@@ -207,5 +211,107 @@ func TestResumeFromSleepEndsSession(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("session did not end after a resume signal")
+	}
+}
+
+// A password sent as a synchronizing literal (no LITERAL+, non-ASCII) is
+// followed by the server's "+" continuation; logged in one stream with the
+// client's lines, that line took the redaction and the password got out.
+func TestDebugLogHidesALiteralPassword(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		r := bufio.NewReader(conn)
+		io.WriteString(conn, "* OK [CAPABILITY IMAP4rev1] hi\r\n")
+		for {
+			line, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			tag, _, _ := strings.Cut(line, " ")
+			if m := regexp.MustCompile(`\{(\d+)\}\r\n$`).FindStringSubmatch(line); m != nil {
+				io.WriteString(conn, "+ go ahead\r\n")
+				n, _ := strconv.Atoi(m[1])
+				if _, err := io.ReadFull(r, make([]byte, n)); err != nil {
+					return
+				}
+				if _, err := r.ReadString('\n'); err != nil {
+					return
+				}
+			}
+			io.WriteString(conn, tag+" OK done\r\n")
+		}
+	}()
+
+	var log syncBuffer
+	p := newTestProber(ln.Addr().String(), &syncBuffer{})
+	p.debug = &log
+	c, err := p.newClient(&imapclient.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Login("kim", "Pässwort").Wait(); err != nil {
+		t.Fatal(err)
+	}
+	got := log.String()
+	if strings.Contains(got, "sswort") {
+		t.Errorf("log contains the password:\n%s", got)
+	}
+	if !strings.Contains(got, "+ go ahead") || !strings.Contains(got, "LOGIN <redacted>") {
+		t.Errorf("log lost the exchange:\n%s", got)
+	}
+}
+
+// An unsolicited FETCH with only a sequence number can reach apply after
+// an EXPUNGE sent after it; it must not land on the next message.
+func TestSeqOnlyFetchIsNotMapped(t *testing.T) {
+	addr := startServer(t)
+	phone := other(t, addr)
+	for _, s := range []string{"a", "b", "c", "d"} {
+		appendMsg(t, phone, s)
+	}
+	var out syncBuffer
+	p := newTestProber(addr, &out)
+	c, err := p.newClient(&imapclient.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if err := c.Login("u", "p").Wait(); err != nil {
+		t.Fatal(err)
+	}
+	sel, err := c.Select("INBOX", nil).Wait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.resync(c, sel, false); err != nil {
+		t.Fatal(err)
+	}
+
+	store(t, phone, 3, imap.FlagSeen)
+	expunge(t, phone, 3)
+	if err := c.Noop().Wait(); err != nil {
+		t.Fatal(err)
+	}
+	p.apply(event{kind: evExpunge, n: 3})
+	p.apply(event{kind: evFetch, fetch: &imapclient.FetchMessageBuffer{SeqNum: 3,
+		Flags: []imap.Flag{imap.FlagSeen, imap.FlagDeleted}}})
+	if len(p.state.flags[4]) != 0 {
+		t.Fatalf("uid 4 got the expunged message's flags: %v", p.state.flags[4])
+	}
+	if err := p.refreshFlags(c, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := fmt.Sprint(p.state.uids); got != "[1 2 4]" || len(p.state.flags[4]) != 0 {
+		t.Errorf("state = %s %v", got, p.state.flags)
 	}
 }

@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"net"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -17,15 +16,7 @@ import (
 // Subject) and a full-text search (each word anywhere, body included).
 // Folders are opened read-only.
 func (p *prober) searchProbe(words []string) error {
-	opts := &imapclient.Options{
-		Dialer:      &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second},
-		DebugWriter: p.debug,
-	}
-	dial := p.dial
-	if dial == nil {
-		dial = imapclient.DialTLS
-	}
-	c, err := dial(p.addr, opts)
+	c, err := p.newClient(&imapclient.Options{})
 	if err != nil {
 		return err
 	}

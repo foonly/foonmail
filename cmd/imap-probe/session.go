@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -21,13 +22,44 @@ var errResumed = errors.New("system resumed from sleep")
 
 type prober struct {
 	addr, user, pass, mailbox string
-	check                     time.Duration // how often to verify the connection is alive
-	debug                     io.Writer
-	dial                      func(string, *imapclient.Options) (*imapclient.Client, error) // nil: implicit TLS
+	check                     time.Duration                       // how often to verify the connection is alive
+	debug                     io.Writer                           // protocol log; nil: none
+	dial                      func(addr string) (net.Conn, error) // nil: implicit TLS
 	out                       *log.Logger
 
 	state       mailboxState
 	printedInfo bool // capabilities and folders are printed once
+
+	// Flags changed in unsolicited FETCH responses without a UID; see
+	// refreshFlags. staleSince is the lowest MODSEQ among them.
+	flagsStale bool
+	staleSince uint64
+}
+
+// newClient connects. The protocol log goes through debugConn rather than
+// go-imap's DebugWriter, which mixes both directions into one stream.
+func (p *prober) newClient(opts *imapclient.Options) (*imapclient.Client, error) {
+	dial := p.dial
+	if dial == nil {
+		dial = dialTLS
+	}
+	conn, err := dial(p.addr)
+	if err != nil {
+		return nil, err
+	}
+	if p.debug != nil {
+		conn = &debugConn{Conn: conn, in: newLineWriter(p.debug), out: newRedactWriter(p.debug)}
+	}
+	return imapclient.New(conn, opts), nil
+}
+
+func dialTLS(addr string) (net.Conn, error) {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	return tls.DialWithDialer(d, "tcp", addr, &tls.Config{ServerName: host, NextProtos: []string{"imap"}})
 }
 
 type eventKind int
@@ -50,30 +82,38 @@ type event struct {
 // sleep, or ctx is cancelled.
 func (p *prober) session(ctx context.Context, wake <-chan struct{}) error {
 	events := make(chan event, 1024)
+	// The handlers run on go-imap's reader goroutine and must not block it:
+	// a full buffer ends the session instead.
+	overflow := make(chan struct{}, 1)
+	push := func(ev event) {
+		select {
+		case events <- ev:
+		default:
+			select {
+			case overflow <- struct{}{}:
+			default:
+			}
+		}
+	}
+	errOverflow := errors.New("unilateral event buffer overflow")
 	opts := &imapclient.Options{
-		Dialer:      &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second},
-		DebugWriter: p.debug,
 		UnilateralDataHandler: &imapclient.UnilateralDataHandler{
-			Expunge: func(seq uint32) { events <- event{kind: evExpunge, n: seq} },
+			Expunge: func(seq uint32) { push(event{kind: evExpunge, n: seq}) },
 			Mailbox: func(d *imapclient.UnilateralDataMailbox) {
 				if d.NumMessages != nil {
-					events <- event{kind: evExists, n: *d.NumMessages}
+					push(event{kind: evExists, n: *d.NumMessages})
 				}
 			},
 			Fetch: func(m *imapclient.FetchMessageData) {
 				if buf, err := m.Collect(); err == nil {
-					events <- event{kind: evFetch, fetch: buf}
+					push(event{kind: evFetch, fetch: buf})
 				}
 			},
 		},
 	}
 
 	p.out.Printf("connecting to %s", p.addr)
-	dial := p.dial
-	if dial == nil {
-		dial = imapclient.DialTLS
-	}
-	c, err := dial(p.addr, opts)
+	c, err := p.newClient(opts)
 	if err != nil {
 		return err
 	}
@@ -135,8 +175,13 @@ func (p *prober) session(ctx context.Context, wake <-chan struct{}) error {
 			case ev := <-events:
 				if p.apply(ev) {
 					fetchNew = true
+				}
+				if fetchNew || p.flagsStale {
 					break wait
 				}
+			case <-overflow:
+				_ = stopIdle()
+				return errOverflow
 			case <-check.C:
 				checkAlive = true
 				break wait
@@ -167,8 +212,18 @@ func (p *prober) session(ctx context.Context, wake <-chan struct{}) error {
 				fetchNew = true
 			}
 		}
+		select {
+		case <-overflow:
+			return errOverflow
+		default:
+		}
 		if fetchNew {
 			if err := p.fetchNew(c, condstore); err != nil {
+				return err
+			}
+		}
+		if p.flagsStale {
+			if err := p.refreshFlags(c, condstore); err != nil {
 				return err
 			}
 		}
@@ -214,11 +269,17 @@ func (p *prober) apply(ev event) bool {
 		f := ev.fetch
 		uid := f.UID
 		if uid == 0 {
-			var ok bool
-			if uid, ok = s.uidForSeq(f.SeqNum); !ok {
-				p.out.Printf("WARNING: FETCH for unknown sequence number %d", f.SeqNum)
-				return false
+			// Not mapped through the sequence numbers: go-imap runs the
+			// Fetch handler on a goroutine of its own, so this can come
+			// after an EXPUNGE the server sent after it, and the number
+			// then points at the next message. refreshFlags asks by UID.
+			if f.Flags != nil {
+				if !p.flagsStale || f.ModSeq < p.staleSince {
+					p.staleSince = f.ModSeq
+				}
+				p.flagsStale = true
 			}
+			return false
 		}
 		if f.Flags != nil {
 			if old, changed := s.setFlags(uid, f.Flags); changed {
@@ -230,6 +291,41 @@ func (p *prober) apply(ev event) bool {
 		}
 	}
 	return false
+}
+
+// refreshFlags fetches flags by UID after FETCH responses that had only a
+// sequence number: with CONDSTORE what changed since the lowest MODSEQ
+// among them, else every message's.
+func (p *prober) refreshFlags(c *imapclient.Client, condstore bool) error {
+	since := p.staleSince
+	p.flagsStale, p.staleSince = false, 0
+	if mb := c.Mailbox(); mb == nil || mb.NumMessages == 0 {
+		return nil
+	}
+	opts := &imap.FetchOptions{UID: true, Flags: true, ModSeq: condstore}
+	if condstore && since > 1 {
+		opts.ChangedSince = since - 1
+	}
+	var msgs []*imapclient.FetchMessageBuffer
+	if err := p.do(c, "fetch flags", func() (err error) {
+		msgs, err = c.Fetch(imap.SeqSet{{Start: 1, Stop: 0}}, opts).Collect()
+		return err
+	}); err != nil {
+		return err
+	}
+	s := &p.state
+	for _, m := range msgs {
+		if m.UID == 0 || !slices.Contains(s.uids, m.UID) {
+			continue
+		}
+		if old, changed := s.setFlags(m.UID, m.Flags); changed {
+			p.out.Printf("FLAGS  uid %d: %s -> %s", m.UID, flagString(old), flagString(s.flags[m.UID]))
+		}
+		if m.ModSeq > s.modSeq {
+			s.modSeq = m.ModSeq
+		}
+	}
+	return nil
 }
 
 // fetchNew fetches messages beyond the last known sequence number.

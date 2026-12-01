@@ -3,19 +3,25 @@ package main
 import (
 	"bytes"
 	"io"
+	"net"
 	"regexp"
 	"sync"
 )
 
-// redactWriter is the protocol log for -debug. It works line by line and
-// hides credentials: the arguments of LOGIN and AUTHENTICATE commands, and
-// the line after one that ends in a literal ({n} or {n+}), which is how a
-// password with special characters is sent.
+// redactWriter is the protocol log for -debug, of what the client sends.
+// It works line by line and hides credentials: the arguments of LOGIN and
+// AUTHENTICATE commands, and the line after one that ends in a literal ({n}
+// or {n+}), which is how a password with special characters is sent.
+//
+// It must see only the client's side: with a synchronizing literal the
+// server's "+" continuation comes between the LOGIN line and the password,
+// and would take the password's redaction (see debugConn).
 type redactWriter struct {
 	mu         sync.Mutex
 	w          io.Writer
 	buf        []byte
 	redactNext bool
+	plain      bool // the server's side: lines are passed on as they are
 }
 
 var (
@@ -24,6 +30,29 @@ var (
 )
 
 func newRedactWriter(w io.Writer) *redactWriter { return &redactWriter{w: w} }
+
+// newLineWriter passes on whole lines, so they don't interleave with the
+// other side's.
+func newLineWriter(w io.Writer) *redactWriter { return &redactWriter{w: w, plain: true} }
+
+// debugConn logs a connection's traffic with one writer per direction.
+type debugConn struct {
+	net.Conn
+	in, out io.Writer // from the server, from the client
+}
+
+func (c *debugConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		_, _ = c.in.Write(p[:n])
+	}
+	return n, err
+}
+
+func (c *debugConn) Write(p []byte) (int, error) {
+	_, _ = c.out.Write(p)
+	return c.Conn.Write(p)
+}
 
 func (r *redactWriter) Write(p []byte) (int, error) {
 	r.mu.Lock()
@@ -44,6 +73,9 @@ func (r *redactWriter) Write(p []byte) (int, error) {
 }
 
 func (r *redactWriter) redact(line string) string {
+	if r.plain {
+		return line
+	}
 	if r.redactNext {
 		r.redactNext = literalEnd.MatchString(line)
 		return "<redacted>"

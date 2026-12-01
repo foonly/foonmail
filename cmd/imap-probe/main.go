@@ -19,7 +19,6 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -71,9 +70,7 @@ func main() {
 		check: *check, out: out,
 	}
 	if *debug {
-		p.debug = newRedactWriter(os.Stderr)
-	} else {
-		p.debug = io.Discard
+		p.debug = os.Stderr
 	}
 
 	if *search != "" {
