@@ -213,3 +213,13 @@ func TestMenu(t *testing.T) {
 		t.Errorf("Version = %v, %v", v, err)
 	}
 }
+
+func TestTooltipTextIsEscaped(t *testing.T) {
+	title, text := splitTooltip("foonmail\nhome: offline (NO <img src=x> & more)")
+	if title != "foonmail" || text != "home: offline (NO &lt;img src=x&gt; &amp; more)" {
+		t.Errorf("splitTooltip = %q, %q", title, text)
+	}
+	if title, text := splitTooltip("foonmail"); title != "foonmail" || text != "" {
+		t.Errorf("one line: %q, %q", title, text)
+	}
+}

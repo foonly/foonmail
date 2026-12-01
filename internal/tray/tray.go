@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -222,14 +223,15 @@ func (t *Tray) watchHost() {
 	}
 }
 
+// splitTooltip makes State.Tooltip the tooltip's title and text. Hosts may
+// read the text as markup (KDE does, as the protocol allows), so it is
+// escaped: it carries text from mail servers, such as their error messages.
 func splitTooltip(s string) (title, text string) {
-	for i := 0; i < len(s); i++ {
-		if s[i] == '\n' {
-			return s[:i], s[i+1:]
-		}
-	}
-	return s, ""
+	title, text, _ = strings.Cut(s, "\n")
+	return title, markupEscaper.Replace(text)
 }
+
+var markupEscaper = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
 
 // item holds the exported D-Bus methods, so Tray's own methods aren't exported.
 type item struct{ t *Tray }
