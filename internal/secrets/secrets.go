@@ -9,8 +9,10 @@
 package secrets
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/zalando/go-keyring"
 
@@ -20,14 +22,57 @@ import (
 // ErrMissing is returned when no password is stored for a server.
 var ErrMissing = errors.New("no password in the keyring")
 
-// get reads one server's own entry.
-func get(s config.Server) (string, error) {
+// ErrNoAnswer is returned when the keyring didn't answer in time, which
+// mostly means it is locked and waiting for the user to unlock it.
+var ErrNoAnswer = errors.New("the keyring didn't answer; is it locked?")
+
+// keyringGet is keyring.Get, replaceable in tests. On a locked keyring it
+// asks the user to unlock it and waits for the answer, however long.
+var keyringGet = keyring.Get
+
+// lookup is a keyring read in progress, shared by everyone wanting the
+// same entry meanwhile, so a locked keyring asks to be unlocked once
+// rather than once per retry.
+type lookup struct {
+	done chan struct{}
+	p    string
+	err  error
+}
+
+var (
+	lookupsMu sync.Mutex
+	lookups   = map[[2]string]*lookup{}
+)
+
+// get reads one server's own entry, giving up when ctx ends. The read
+// itself goes on, and a later get for the entry waits for it instead of
+// starting another.
+func get(ctx context.Context, s config.Server) (string, error) {
 	service, user := s.SecretService()
-	p, err := keyring.Get(service, user)
-	if errors.Is(err, keyring.ErrNotFound) {
+	key := [2]string{service, user}
+	lookupsMu.Lock()
+	l := lookups[key]
+	if l == nil {
+		l = &lookup{done: make(chan struct{})}
+		lookups[key] = l
+		go func() {
+			l.p, l.err = keyringGet(service, user)
+			lookupsMu.Lock()
+			delete(lookups, key)
+			lookupsMu.Unlock()
+			close(l.done)
+		}()
+	}
+	lookupsMu.Unlock()
+	select {
+	case <-l.done:
+	case <-ctx.Done():
+		return "", fmt.Errorf("%w (%s on %s): %w", ErrNoAnswer, s.Username, s.Host, ctx.Err())
+	}
+	if errors.Is(l.err, keyring.ErrNotFound) {
 		return "", ErrMissing
 	}
-	return p, err
+	return l.p, l.err
 }
 
 // Store saves a server's password in the keyring.
@@ -36,15 +81,25 @@ func Store(s config.Server, password string) error {
 	return keyring.Set(service, user, password)
 }
 
-// Lookup returns the password for a server of one of cfg's accounts.
+// Lookup returns the password for a server of one of cfg's accounts,
+// waiting as long as the keyring takes: on a locked keyring, until the
+// user answers its unlock prompt. See LookupContext.
 func Lookup(cfg *config.Config, s config.Server) (string, error) {
-	p, err := get(s)
+	return LookupContext(context.Background(), cfg, s)
+}
+
+// LookupContext is Lookup giving up with ErrNoAnswer when ctx ends, such
+// as while the keyring waits to be unlocked.
+func LookupContext(ctx context.Context, cfg *config.Config, s config.Server) (string, error) {
+	p, err := get(ctx, s)
 	if !errors.Is(err, ErrMissing) {
 		return p, err
 	}
 	if imap, ok := sharedWith(cfg, s); ok {
-		if p, err := get(imap); err == nil {
+		if p, err := get(ctx, imap); err == nil {
 			return p, nil
+		} else if errors.Is(err, ErrNoAnswer) {
+			return "", err
 		}
 	}
 	return "", fmt.Errorf("%w for %s on %s; run: foonmailctl passwords", ErrMissing, s.Username, s.Host)
@@ -97,7 +152,7 @@ func Needs(cfg *config.Config) []Need {
 		}
 		seen[[2]string{service, user}] = true
 		n := Need{Account: account, Role: role, Server: s}
-		switch _, err := get(s); {
+		switch _, err := get(context.Background(), s); {
 		case err == nil:
 			n.State = Stored
 		case errors.Is(err, ErrMissing):

@@ -1,8 +1,11 @@
 package secrets
 
 import (
+	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/zalando/go-keyring"
 
@@ -61,5 +64,37 @@ func TestNeeds(t *testing.T) {
 	Store(cfg.Accounts[1].IMAP, "y")
 	if got, want := describe(), "home IMAP stored; gmail IMAP stored; gmail SMTP uses the IMAP password; "; got != want {
 		t.Errorf("stored:\n got %s\nwant %s", got, want)
+	}
+}
+
+// A locked keyring waits for the user to unlock it. A lookup gives up when
+// its context ends, and retries meanwhile wait for the same read rather
+// than each asking the user again.
+func TestLookupGivesUpOnLockedKeyring(t *testing.T) {
+	unlock := make(chan struct{})
+	var reads atomic.Int32
+	keyringGet = func(service, user string) (string, error) {
+		reads.Add(1)
+		<-unlock
+		return "secret", nil
+	}
+	t.Cleanup(func() { keyringGet = keyring.Get })
+	cfg := gmailAndHome()
+	home := cfg.Accounts[0].IMAP
+
+	for range 3 {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		_, err := LookupContext(ctx, cfg, home)
+		cancel()
+		if !errors.Is(err, ErrNoAnswer) {
+			t.Fatalf("while locked: err = %v", err)
+		}
+	}
+	if n := reads.Load(); n != 1 {
+		t.Errorf("%d keyring reads while locked, want 1", n)
+	}
+	close(unlock)
+	if p, err := LookupContext(context.Background(), cfg, home); err != nil || p != "secret" {
+		t.Errorf("after unlocking: %q, %v", p, err)
 	}
 }
