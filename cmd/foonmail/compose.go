@@ -40,8 +40,9 @@ type composer struct {
 	draftOf     *cache.Entry // the stored draft being continued, deleted once sent
 	returnTo    mode
 	account     *config.Account // the account it was started from
-	autosave    string          // where it is kept while being written; "" for nowhere
+	store       *autosaveStore  // where it is kept while being written; nil for nowhere
 	busy        bool            // sending, picking files or in the external editor
+	sending     bool            // with the daemon, to send or save to Drafts
 	discarding  bool            // Esc was pressed once with something written
 
 	// Address suggestions for the entry being typed in suggField.
@@ -85,7 +86,10 @@ func (c *composer) changed() bool {
 
 // startCompose opens the compose view on a draft.
 func (u *ui) startCompose(d *compose.Draft, answering *cache.Entry) {
-	c := &composer{base: d, initial: *d, answering: answering, returnTo: u.mode, account: u.account, autosave: u.autosavePath}
+	c := &composer{base: d, initial: *d, answering: answering, returnTo: u.mode, account: u.account}
+	if u.autosavePath != "" {
+		c.store = newAutosaveStore(u.autosavePath)
+	}
 	for _, e := range []*widget.Editor{&c.from, &c.to, &c.cc, &c.bcc, &c.subject} {
 		e.SingleLine = true
 	}
@@ -219,12 +223,19 @@ func (u *ui) sendComposed() {
 	c.busy = true
 	u.notice = "Sending…"
 	account, to := u.accountFor(d.From, c.account).Name, d.To
+	note := u.submitting(c)
+	u.calls.Add(1)
 	go func() {
+		defer u.calls.Done()
+		note()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		_, err := u.daemon.Send(ctx, account, raw)
 		u.post(func() {
 			c.busy = false
+			if err != nil {
+				u.notSubmitted(c)
+			}
 			switch {
 			case errors.Is(err, rpc.ErrNotRunning):
 				u.notice = "foonmaild isn't running: the message wasn't sent"
@@ -534,12 +545,19 @@ func (u *ui) saveDraft() {
 	c.busy = true
 	u.notice = "Saving to Drafts…"
 	account, old := u.accountFor(c.from.Text(), c.account).Name, c.draftOf
+	note := u.submitting(c)
+	u.calls.Add(1)
 	go func() {
+		defer u.calls.Done()
+		note()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		err := u.daemon.SaveDraft(ctx, account, raw)
 		u.post(func() {
 			c.busy = false
+			if err != nil {
+				u.notSubmitted(c)
+			}
 			switch {
 			case errors.Is(err, rpc.ErrNotFound):
 				u.notice = "Couldn't save: this account has no Drafts folder"

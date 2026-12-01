@@ -233,7 +233,9 @@ func run(w *app.Window, u *ui) error {
 		}
 		switch e := ev.(type) {
 		case app.DestroyEvent:
-			u.autosave() // what was typed since the last autosave
+			// Mail just sent gets a moment to be confirmed, and what was
+			// typed since the last autosave is kept.
+			u.finishUp(3 * time.Second)
 			return e.Err
 		case app.ConfigEvent:
 			// Looking at the window counts as looking at the mail.

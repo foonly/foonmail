@@ -180,6 +180,7 @@ func TestAutosaveAndRestore(t *testing.T) {
 	base := h.u.now()
 	h.u.now = func() time.Time { return base.Add(autosaveDelay + time.Second) }
 	h.frame()
+	h.u.diskWork.Wait() // it is written in the background
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal("not saved after the pause:", err)
@@ -208,6 +209,7 @@ func TestAutosaveAndRestore(t *testing.T) {
 	// Sending it removes the copy.
 	h2.press(key.NameReturn, key.ModCtrl)
 	h2.eventually("sent", func() bool { return h2.u.mode == modeList })
+	h2.u.diskWork.Wait()
 	if _, err := os.Stat(path); err == nil {
 		t.Error("the autosaved copy outlived sending")
 	}

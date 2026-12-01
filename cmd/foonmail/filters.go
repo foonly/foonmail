@@ -272,11 +272,14 @@ func (u *ui) submitForm() {
 
 // saveRules writes rules to the server; done runs once they are there.
 func (u *ui) saveRules(rules []sieve.Rule, done func()) {
-	u.saveScript(sieve.Script(rules), done)
+	u.saveScript(u.filters, sieve.Script(rules), done)
 }
 
-func (u *ui) saveScript(script string, done func()) {
-	fv := u.filters
+// saveScript writes script to fv's account. fv is the view it was written
+// in, which may have been left by the time the server answers: done then
+// doesn't run, and the script still goes to that account, not to whichever
+// account's filters show now.
+func (u *ui) saveScript(fv *filterView, script string, done func()) {
 	fv.saving = true
 	u.notice = "Saving the filters…"
 	go func() {
@@ -294,9 +297,12 @@ func (u *ui) saveScript(script string, done func()) {
 			}
 			fv.draft, fv.other = "", ""
 			fv.setScript(script)
-			if done != nil {
+			switch {
+			case u.filters != fv:
+				u.notice = "Filters of " + fv.account + " saved"
+			case done != nil:
 				done()
-			} else {
+			default:
 				u.notice = "Filters saved"
 			}
 		})
@@ -371,7 +377,7 @@ func (u *ui) editScript() {
 			case edited == text:
 				u.notice = "The external editor closed without changes."
 			default:
-				u.saveScript(edited, nil)
+				u.saveScript(fv, edited, nil) // fv's account, even if another account's filters show now
 			}
 		})
 	}()

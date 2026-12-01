@@ -178,6 +178,8 @@ type ui struct {
 	results   chan func()
 	done      chan struct{}
 	closeOnce sync.Once
+	calls     sync.WaitGroup // sending or saving to Drafts, waited for on closing
+	diskWork  sync.WaitGroup // autosave writes and removals, waited for on closing
 
 	mono                       font.Font
 	muted, line, barBg, accent color.NRGBA
@@ -323,14 +325,24 @@ func (u *ui) applyFilter(keep string) {
 	u.selectKey(keep)
 }
 
-// selectKey selects the conversation with key keep if it is shown, else
-// the first.
+// selectKey selects the conversation with key keep if it is shown, else,
+// while a conversation is being read, the one that has its messages now
+// (its key changes when an older message joins it), else the first.
 func (u *ui) selectKey(keep string) {
 	u.sel = 0
+	found := false
 	for vi, i := range u.view {
 		if u.convs[i].key == keep {
-			u.sel = vi
+			u.sel, found = vi, true
 			break
+		}
+	}
+	if !found && u.mode == modeView {
+		for vi, i := range u.view {
+			if u.holdsOpen(&u.convs[i]) {
+				u.sel = vi
+				break
+			}
 		}
 	}
 	u.ensureVisible()
@@ -437,7 +449,13 @@ func (u *ui) openAt(folderID int64, uid uint32) {
 			})
 		}
 		if anyShown && len(toMark) > 0 {
-			u.post(func() { u.setFlagOnFolder(markFolder, toMark, `\Seen`, true) })
+			u.post(func() {
+				// Only if it is still being read: j past it, or Esc before it
+				// came, isn't reading it.
+				if u.conv == o && u.mode != modeList {
+					u.setFlagOnFolder(markFolder, toMark, `\Seen`, true)
+				}
+			})
 		}
 	}()
 }

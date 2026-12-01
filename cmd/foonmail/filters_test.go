@@ -1,7 +1,10 @@
 package main
 
 import (
+	"context"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"gioui.org/io/key"
@@ -165,5 +168,70 @@ func TestFilterFormTab(t *testing.T) {
 	h.press(key.NameSpace)
 	if !f.markRd {
 		t.Error("Space didn't tick mark-read")
+	}
+}
+
+// putRecorder notes which account each script is written to.
+type putRecorder struct {
+	*fakeDaemon
+	mu   sync.Mutex
+	puts []string
+}
+
+func (d *putRecorder) PutFilters(_ context.Context, account, _ string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.puts = append(d.puts, account)
+	return nil
+}
+
+func (d *putRecorder) accounts() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return slices.Clone(d.puts)
+}
+
+// slowEditor adds a line to the file after a moment, like an editor
+// someone saves in.
+func slowEditor() []string {
+	return []string{"sh", "-c", `sleep 0.3; echo '# edited' >> "$1"`, "sh"}
+}
+
+// The script edited in the external editor goes to the account it came
+// from, even when the view was left and another account's filters opened
+// while the editor was open.
+func TestEditedScriptGoesToItsAccount(t *testing.T) {
+	h := newHarness(t)
+	addSecondAccount(t, h)
+	d := &putRecorder{fakeDaemon: h.daemon}
+	h.u.daemon, h.u.editorArgv = d, slowEditor
+	h.press("F", key.ModShift)
+	h.eventually("the filters loaded", func() bool { return h.u.filters != nil && !h.u.filters.loading })
+	h.press("E")
+	h.press(key.NameEscape)
+	h.press(key.NameTab)
+	h.press("F", key.ModShift)
+	if h.u.filters == nil || h.u.filters.account != "work" {
+		t.Fatalf("filters %+v", h.u.filters)
+	}
+	h.eventually("saved", func() bool { return strings.Contains(h.u.notice, "Filters of home saved") })
+	if got := d.accounts(); !slices.Equal(got, []string{"home"}) {
+		t.Errorf("home's edited script was written to %v", got)
+	}
+}
+
+// Leaving the filters while the editor is open doesn't crash once it closes.
+func TestEditedScriptAfterLeavingTheFilters(t *testing.T) {
+	h := newHarness(t)
+	d := &putRecorder{fakeDaemon: h.daemon}
+	h.u.daemon, h.u.editorArgv = d, slowEditor
+	h.press("F", key.ModShift)
+	h.eventually("the filters loaded", func() bool { return h.u.filters != nil && !h.u.filters.loading })
+	h.press("E")
+	h.press(key.NameEscape)
+	h.eventually("saved", func() bool { return len(d.accounts()) == 1 })
+	h.frame()
+	if h.u.mode != modeList || h.u.filters != nil {
+		t.Errorf("mode %v, filters %v", h.u.mode, h.u.filters)
 	}
 }

@@ -51,8 +51,17 @@ type movingKey struct {
 
 // targets is what a, s, d, v and N act on: in the list, the marked
 // conversations that are shown, or else the selected one; in the
-// conversation view, the open one.
+// conversation view, the open one, as the list has it now. If the list no
+// longer has it (moved away elsewhere), nothing: the selection has fallen
+// on another conversation, which isn't the one being read.
 func (u *ui) targets() []*conversation {
+	if u.mode == modeView {
+		if c := u.current(); c != nil && u.holdsOpen(c) {
+			return []*conversation{c}
+		}
+		u.notice = "This conversation isn't in " + u.folder.Name + " any more"
+		return nil
+	}
 	if u.mode == modeList && len(u.marks) > 0 {
 		var out []*conversation
 		for _, i := range u.view {
@@ -68,6 +77,25 @@ func (u *ui) targets() []*conversation {
 		return []*conversation{c}
 	}
 	return nil
+}
+
+// holdsOpen reports whether c has one of the open conversation's messages
+// in the folder. Its key may differ from the open one's: an older message
+// that arrived since, or a thread joined to it, changes it.
+func (u *ui) holdsOpen(c *conversation) bool {
+	o := u.conv
+	if o == nil {
+		return false
+	}
+	open := map[movingKey]bool{}
+	for _, m := range slices.Concat(o.conv.members, o.conv.copies) {
+		if m.FolderID == u.folder.ID {
+			open[movingKey{m.FolderID, m.UID}] = true
+		}
+	}
+	return slices.ContainsFunc(slices.Concat(c.members, c.copies), func(m cache.Entry) bool {
+		return open[movingKey{m.FolderID, m.UID}]
+	})
 }
 
 // moveConversation moves the targeted conversations' messages in this

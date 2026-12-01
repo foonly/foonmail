@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"gioui.org/io/key"
 
@@ -88,4 +89,55 @@ func TestFailedMoveBringsTheConversationBack(t *testing.T) {
 	h.eventually("back with the reason", func() bool {
 		return len(h.u.convs) == 2 && strings.Contains(h.u.notice, "server said no")
 	})
+}
+
+// Keys in the conversation view act on the conversation being read, even
+// when a reload has changed the list under it: here a reply to "Invoice"
+// arrives dated before it (a skewed clock), which changes the
+// conversation's key.
+func TestViewActsOnTheOpenConversation(t *testing.T) {
+	h := newHarness(t)
+	h.press(key.NameDownArrow)
+	h.press(key.NameReturn)
+	h.eventually("loaded", h.loaded)
+	if h.u.conv.conv.key != "x" {
+		t.Fatalf("opened %q", h.u.conv.conv.key)
+	}
+	ctx := context.Background()
+	env := cache.Envelope{MessageID: "z", InReplyTo: "x", Subject: "Re: Invoice",
+		From: cache.Address{Name: "Eve", Addr: "eve@example.com"}, Date: time.Date(2026, 11, 4, 7, 0, 0, 0, time.UTC)}
+	if err := h.db.AddMessages(ctx, h.inbox.ID, []cache.NewMessage{{UID: 9, Flags: []string{`\Seen`}, Envelope: env}}); err != nil {
+		t.Fatal(err)
+	}
+	h.u.reload() // as on FolderChanged
+	if h.selectedKey() != "z" {
+		t.Errorf("after the reload the list selects %q, not the open conversation", h.selectedKey())
+	}
+	h.press("A")
+	want := fmt.Sprintf("%d:[9 3]->%d", h.inbox.ID, h.archive.ID) // oldest first
+	h.eventually("moved", func() bool { return len(h.daemon.moveCalls()) > 0 })
+	if got := h.daemon.moveCalls(); !slices.Equal(got, []string{want}) {
+		t.Errorf("reading Invoice, a moved %v; want %v", got, want)
+	}
+}
+
+// When the conversation being read leaves the folder elsewhere, the keys
+// that act on it do nothing rather than act on whatever the list selects.
+func TestViewKeysAfterTheConversationLeft(t *testing.T) {
+	h := newHarness(t)
+	h.addTrash()
+	h.press(key.NameDownArrow)
+	h.press(key.NameReturn)
+	h.eventually("loaded", h.loaded)
+	h.db.RemoveUIDs(context.Background(), h.inbox.ID, []uint32{3}) // moved by another client
+	h.u.reload()
+	h.press("A")
+	h.press("D")
+	h.press("!")
+	if moves, c := h.daemon.moveCalls(), h.daemon.calls(); len(moves) != 0 || len(c.flagged) != 0 {
+		t.Errorf("acted on another conversation: moves %v, flags %v", moves, c.flagged)
+	}
+	if !strings.Contains(h.u.notice, "isn't in INBOX any more") {
+		t.Errorf("notice %q", h.u.notice)
+	}
 }
