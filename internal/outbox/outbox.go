@@ -32,6 +32,12 @@ var (
 	ErrTooLarge = errors.New("the message is larger than the server accepts")
 	// ErrNotFound means there is no such outbox item.
 	ErrNotFound = errNoItem
+	// ErrNotResolvable means Resolve was asked about a message that is
+	// neither uncertain nor failed.
+	ErrNotResolvable = errors.New("only uncertain or failed messages can be resolved")
+	// ErrRefused means a failed message was to be accepted as sent; the
+	// server refused it, so it can only be sent again.
+	ErrRefused = errors.New("the server refused this message, so it wasn't sent; it can only be sent again")
 )
 
 // Sender submits a message over SMTP; see SMTP.
@@ -170,21 +176,26 @@ func (o *Outbox) Undo(ctx context.Context, id int64) error {
 }
 
 // Resolve settles an Uncertain message: resend it, or accept that it was
-// sent (it is then copied to Sent like any sent message).
+// sent (it is then copied to Sent like any sent message). A Failed message
+// can be resent, but not accepted as sent: the server refused it.
 func (o *Outbox) Resolve(ctx context.Context, id int64, resend bool) error {
-	to := Sent
+	to, from := Sent, []State{Uncertain}
 	if resend {
-		to = Waiting
+		to, from = Waiting, []State{Uncertain, Failed}
 	}
-	ok, err := o.store.resolve(ctx, id, to, o.opts.Now(), resend)
+	ok, err := o.store.resolve(ctx, id, to, o.opts.Now(), resend, from...)
 	if err != nil {
 		return err
 	}
 	if !ok {
-		if _, err := o.store.get(ctx, id); err != nil {
+		it, err := o.store.get(ctx, id)
+		if err != nil {
 			return notFound(err)
 		}
-		return errors.New("only uncertain or failed messages can be resolved")
+		if it.State == Failed {
+			return ErrRefused
+		}
+		return ErrNotResolvable
 	}
 	o.poke()
 	return nil
@@ -285,6 +296,7 @@ func (o *Outbox) send(ctx context.Context, it Item) {
 		ev.Kind = SentOK
 		o.notify(ev)
 		it.State = Sent
+		it.Attempts++ // as recorded just now
 		o.copyToSent(ctx, it)
 	case errors.Is(err, ErrUncertain):
 		o.recordOutcome(ctx, it.ID, Uncertain, now, err.Error(), true)

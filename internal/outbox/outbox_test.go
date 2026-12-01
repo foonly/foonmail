@@ -546,3 +546,42 @@ func TestRecordOutcomeSurvivesCancelledCtx(t *testing.T) {
 		t.Errorf("state = %s, want %s", got, Sent)
 	}
 }
+
+func TestFailedCantBeAcceptedAsSent(t *testing.T) {
+	e := newEnv(t, 0)
+	id := e.submit(msg)
+	if err := e.ob.Resolve(context.Background(), id, false); !errors.Is(err, ErrNotResolvable) {
+		t.Errorf("resolving a waiting message: err = %v", err)
+	}
+	if _, err := e.ob.store.db.Exec(`UPDATE outbox SET state = ? WHERE id = ?`, Failed, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ob.Resolve(context.Background(), id, false); !errors.Is(err, ErrRefused) {
+		t.Errorf("accepting a refused message as sent: err = %v", err)
+	}
+	if e.state(id) != Failed {
+		t.Errorf("state %s, want failed", e.state(id))
+	}
+	if sent, _ := e.copier.counts(); sent != 0 {
+		t.Errorf("%d copies in Sent of a message that wasn't sent", sent)
+	}
+}
+
+func TestCopyToSentCountsTheSendAttempt(t *testing.T) {
+	e := newEnv(t, 0)
+	e.copier.err = errors.New("IMAP is down")
+	id := e.submit(msg)
+	// One attempt short of giving up the copy, once the send is counted.
+	if _, err := e.ob.store.db.Exec(`UPDATE outbox SET attempts = ?, send_after = 0 WHERE id = ?`, 2*maxAttempts-2, id); err != nil {
+		t.Fatal(err)
+	}
+	it, err := e.ob.store.get(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.ob.send(context.Background(), it)
+	it, _ = e.ob.store.get(context.Background(), id)
+	if it.State != Done || !strings.Contains(it.Error, "gave up") {
+		t.Errorf("after the last copy attempt: state %s, error %q", it.State, it.Error)
+	}
+}

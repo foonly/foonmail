@@ -193,15 +193,19 @@ func (s *store) setOutcome(ctx context.Context, id int64, to State, next time.Ti
 	return err
 }
 
-// resolve atomically transitions an Uncertain or Failed item to to, updating
+// resolve atomically transitions an item in one of from to to, updating
 // send_after, clearing last_error, and optionally resetting attempts.
-func (s *store) resolve(ctx context.Context, id int64, to State, next time.Time, resetAttempts bool) (bool, error) {
+func (s *store) resolve(ctx context.Context, id int64, to State, next time.Time, resetAttempts bool, from ...State) (bool, error) {
 	q := `UPDATE outbox SET state = ?, send_after = ?, last_error = '', updated_at = ?`
 	if resetAttempts {
 		q += `, attempts = 0`
 	}
-	q += ` WHERE id = ? AND state IN (?, ?)`
-	res, err := s.db.ExecContext(ctx, q, to, ms(next), ms(time.Now()), id, Uncertain, Failed)
+	q += ` WHERE id = ? AND state IN (` + strings.TrimSuffix(strings.Repeat("?,", len(from)), ",") + `)`
+	args := []any{to, ms(next), ms(time.Now()), id}
+	for _, f := range from {
+		args = append(args, f)
+	}
+	res, err := s.db.ExecContext(ctx, q, args...)
 	if err != nil {
 		return false, err
 	}
