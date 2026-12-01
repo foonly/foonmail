@@ -165,3 +165,75 @@ func TestNoServer(t *testing.T) {
 		t.Error("New succeeded without a notification server")
 	}
 }
+
+// Another client on the bus can send signals that look like the server's;
+// they mustn't press a notification's buttons or forget its handler.
+func TestIgnoresSignalsFromOthers(t *testing.T) {
+	bus := dbustest.Start(t)
+	srv := startServer(t, bus, "actions")
+	c, err := New(bus.Conn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	actions := make(chan string, 4)
+	id, err := c.Send(&Notification{Summary: "Sending", Actions: []Action{{"undo", "Undo"}},
+		OnAction: func(k string) { actions <- k }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := bus.Conn()
+	other.Emit(objPath, iface+".NotificationClosed", id, ClosedDismissed)
+	other.Emit(objPath, iface+".ActionInvoked", id, "forged")
+	// Then the server's own, which still finds its handler.
+	srv.conn.Emit(objPath, iface+".ActionInvoked", id, "undo")
+	select {
+	case k := <-actions:
+		if k != "undo" {
+			t.Errorf("action %q, want the server's undo", k)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server's own action was lost")
+	}
+	select {
+	case k := <-actions:
+		t.Errorf("forged action %q delivered", k)
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+// hangingServer never answers Notify.
+type hangingServer struct{ release chan struct{} }
+
+func (hangingServer) GetCapabilities() ([]string, *dbus.Error) { return nil, nil }
+func (hangingServer) GetServerInformation() (string, string, string, string, *dbus.Error) {
+	return "hang", "", "", "", nil
+}
+func (s hangingServer) Notify(string, uint32, string, string, string, []string, map[string]dbus.Variant, int32) (uint32, *dbus.Error) {
+	<-s.release
+	return 1, nil
+}
+
+func TestSendGivesUpOnAHungServer(t *testing.T) {
+	old := callTimeout
+	callTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { callTimeout = old })
+	bus := dbustest.Start(t)
+	srv := hangingServer{release: make(chan struct{})}
+	t.Cleanup(func() { close(srv.release) })
+	conn := bus.Conn()
+	conn.Export(srv, objPath, iface)
+	if _, err := conn.RequestName(busName, dbus.NameFlagDoNotQueue); err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(bus.Conn())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if _, err := c.Send(&Notification{Summary: "hello"}); err == nil {
+		t.Error("Send to a hung server succeeded")
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("Send took %s", took)
+	}
+}

@@ -4,6 +4,7 @@
 package notify
 
 import (
+	"context"
 	"fmt"
 	"slices"
 	"strings"
@@ -18,6 +19,10 @@ const (
 	objPath = "/org/freedesktop/Notifications"
 	iface   = "org.freedesktop.Notifications"
 )
+
+// callTimeout bounds each call to the notification server: callers such
+// as foonmaild's event loop can't wait on one that hangs.
+var callTimeout = 5 * time.Second
 
 // Close reasons from the specification.
 const (
@@ -79,15 +84,17 @@ func New(conn *dbus.Conn) (*Client, error) {
 		handlers: map[uint32]*Notification{},
 		signals:  make(chan *dbus.Signal, 32),
 	}
-	if err := c.obj.Call(iface+".GetCapabilities", 0).Store(&c.server.Capabilities); err != nil {
+	if err := c.call(iface + ".GetCapabilities").Store(&c.server.Capabilities); err != nil {
 		return nil, fmt.Errorf("notification server: %w", err)
 	}
-	c.obj.Call(iface+".GetServerInformation", 0).Store(
+	c.call(iface+".GetServerInformation").Store(
 		&c.server.Name, &c.server.Vendor, &c.server.Version, &c.server.SpecVersion)
 
+	// Any client on the bus may send signals with the server's path and
+	// interface; the bus delivers only the server's own (see also fromServer).
 	for _, member := range []string{"ActionInvoked", "NotificationClosed"} {
-		if err := conn.AddMatchSignal(dbus.WithMatchInterface(iface), dbus.WithMatchMember(member),
-			dbus.WithMatchObjectPath(objPath)); err != nil {
+		if err := conn.AddMatchSignal(dbus.WithMatchSender(busName), dbus.WithMatchInterface(iface),
+			dbus.WithMatchMember(member), dbus.WithMatchObjectPath(objPath)); err != nil {
 			return nil, err
 		}
 	}
@@ -126,7 +133,7 @@ func (c *Client) Send(n *Notification) (uint32, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var id uint32
-	err := c.obj.Call(iface+".Notify", 0, n.AppName, n.ReplacesID, n.Icon, n.Summary, body,
+	err := c.call(iface+".Notify", n.AppName, n.ReplacesID, n.Icon, n.Summary, body,
 		actions, hints, timeout).Store(&id)
 	if err != nil {
 		return 0, err
@@ -137,7 +144,24 @@ func (c *Client) Send(n *Notification) (uint32, error) {
 
 // Close removes a notification from the screen.
 func (c *Client) Close(id uint32) error {
-	return c.obj.Call(iface+".CloseNotification", 0, id).Err
+	return c.call(iface+".CloseNotification", id).Err
+}
+
+func (c *Client) call(method string, args ...any) *dbus.Call {
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	return c.obj.CallWithContext(ctx, method, 0, args...)
+}
+
+// fromServer checks that a signal came from the notification server, not
+// another client using its interface: signals matched by other rules on
+// the connection arrive here too.
+func (c *Client) fromServer(sig *dbus.Signal) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), callTimeout)
+	defer cancel()
+	var owner string
+	err := c.conn.BusObject().CallWithContext(ctx, "org.freedesktop.DBus.GetNameOwner", 0, busName).Store(&owner)
+	return err == nil && sig.Sender == owner
 }
 
 func (c *Client) dispatch() {
@@ -151,12 +175,19 @@ func (c *Client) dispatch() {
 		}
 		c.mu.Lock()
 		n := c.handlers[id]
-		if sig.Name == iface+".NotificationClosed" {
-			delete(c.handlers, id)
-		}
 		c.mu.Unlock()
 		if n == nil {
 			continue // another application's notification
+		}
+		if !c.fromServer(sig) {
+			continue
+		}
+		if sig.Name == iface+".NotificationClosed" {
+			c.mu.Lock()
+			if c.handlers[id] == n {
+				delete(c.handlers, id)
+			}
+			c.mu.Unlock()
 		}
 		switch sig.Name {
 		case iface + ".ActionInvoked":
