@@ -1,5 +1,24 @@
 # Changelog
 
+### v1.1.3 (2026-12-01)
+
+#### Bug Fixes
+
+- foonmail: act on the open conversation and make autosave safe (8f2d4d5)
+- foonmailctl: match -change account case-insensitively (66cf1e2)
+- config: bracket IPv6 hosts and validate managesieve (3c1f455)
+- tray: escape tooltip text (383c0ac)
+- notify: time out server calls and ignore signals not from the server (07809e3)
+- foonmaild: bound keyring waits, trust only NetworkManager, refuse late searches (e2ce48f)
+- secrets: stop a locked keyring from blocking foonmaild (44db688)
+- outbox: accept only uncertain messages as sent (ebf9fc2)
+- compose: fold long address and subject headers (6ac935b)
+- render: cap multipart depth, exact cid inlining, punycode link hosts (d7dd495)
+- imap-probe: keep literal passwords out of -debug; non-blocking handlers (b949309)
+- sieve: bound the total size of a ManageSieve response (e9e5b88)
+- imapsync: make moves, live INBOX events and connecting safe (770b810)
+- cache: ignore stale flag updates; count only Sent mail as sent (786b243)
+
 ### v1.1.2 (2026-12-01)
 
 #### Bug Fixes
