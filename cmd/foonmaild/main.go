@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/godbus/dbus/v5"
 
@@ -79,14 +80,6 @@ func run(configPath string, log *slog.Logger) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	// Warn about missing passwords up front, but keep going: the keyring may
-	// still be locked at login, and the sync loops retry.
-	for i := range cfg.Accounts {
-		if _, err := passwords(cfg)(cfg.Accounts[i].IMAP); err != nil {
-			log.Warn("password not available yet", "account", cfg.Accounts[i].Name, "err", err)
-		}
-	}
-
 	waker := &imapsync.Waker{}
 
 	h, err := newHub(ctx, cfg, db, nil, nil, log)
@@ -102,7 +95,7 @@ func run(configPath string, log *slog.Logger) error {
 			Account:  acct,
 			DB:       db,
 			Log:      log,
-			Password: passwords(cfg),
+			Password: passwords(ctx, cfg),
 			Notify:   h.notify,
 		})
 		if err != nil {
@@ -115,7 +108,7 @@ func run(configPath string, log *slog.Logger) error {
 
 	// The outbox lives in the data directory: unsent mail can't be rebuilt
 	// from the server. Without it the daemon still syncs.
-	sender := &outbox.SMTP{Password: passwords(cfg)}
+	sender := &outbox.SMTP{Password: passwords(ctx, cfg)}
 	ob, err := outbox.Open(outbox.Options{
 		DataDir:  cfg.DataDir,
 		Accounts: cfg.Accounts,
@@ -147,7 +140,7 @@ func run(configPath string, log *slog.Logger) error {
 			api = ob
 		}
 		svc, err = exportService(conn, db, backends, api, h, waker.Wake,
-			&sieveFilters{cfg: cfg, password: passwords(cfg)}, log)
+			&sieveFilters{cfg: cfg, password: passwords(ctx, cfg)}, log)
 		if err != nil {
 			return err
 		}
@@ -155,6 +148,18 @@ func run(configPath string, log *slog.Logger) error {
 		h.signals = svc
 	}
 	var wg sync.WaitGroup
+	// Warn about missing passwords up front, but keep going: the keyring may
+	// still be locked at login, waiting for the user, and the sync loops
+	// retry. Aside, so that wait doesn't hold up taking the bus name.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := range cfg.Accounts {
+			if _, err := passwords(ctx, cfg)(cfg.Accounts[i].IMAP); err != nil {
+				log.Warn("password not available yet", "account", cfg.Accounts[i].Name, "err", err)
+			}
+		}
+	}()
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
@@ -220,7 +225,17 @@ func connectDesktop(h *hub, conn *dbus.Conn, syncNow func(), log *slog.Logger) (
 	}
 }
 
-// passwords reads servers' passwords from the keyring.
-func passwords(cfg *config.Config) func(config.Server) (string, error) {
-	return func(s config.Server) (string, error) { return secrets.Lookup(cfg, s) }
+// keyringTimeout bounds a password lookup. A locked keyring waits for the
+// user to unlock it; the caller retries later meanwhile, joining the same
+// unlock prompt rather than opening another.
+const keyringTimeout = 30 * time.Second
+
+// passwords reads servers' passwords from the keyring, giving up after
+// keyringTimeout or when ctx (the daemon's lifetime) ends.
+func passwords(ctx context.Context, cfg *config.Config) func(config.Server) (string, error) {
+	return func(s config.Server) (string, error) {
+		ctx, cancel := context.WithTimeout(ctx, keyringTimeout)
+		defer cancel()
+		return secrets.LookupContext(ctx, cfg, s)
+	}
 }

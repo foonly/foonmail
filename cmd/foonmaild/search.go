@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -21,19 +22,29 @@ type searches struct {
 	mu      sync.Mutex
 	next    int64
 	running map[int64]context.CancelFunc
+	closed  bool // stopAll has run: no new searches
 	wg      sync.WaitGroup
 }
 
-func (ss *searches) start(parent context.Context) (int64, context.Context) {
+// errShuttingDown refuses work that would outlive the daemon.
+var errShuttingDown = errors.New("foonmaild is shutting down")
+
+// start registers a new search, counted in wg until its goroutine calls
+// wg.Done. It fails once stopAll has run, so no search outlives it.
+func (ss *searches) start(parent context.Context) (int64, context.Context, error) {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
+	if ss.closed {
+		return 0, nil, errShuttingDown
+	}
+	ss.wg.Add(1)
 	ctx, cancel := context.WithTimeout(parent, searchTimeout)
 	ss.next++
 	if ss.running == nil {
 		ss.running = map[int64]context.CancelFunc{}
 	}
 	ss.running[ss.next] = cancel
-	return ss.next, ctx
+	return ss.next, ctx, nil
 }
 
 func (ss *searches) stop(id int64) {
@@ -48,6 +59,7 @@ func (ss *searches) stop(id int64) {
 
 func (ss *searches) stopAll() {
 	ss.mu.Lock()
+	ss.closed = true
 	cancels := make([]context.CancelFunc, 0, len(ss.running))
 	for id, cancel := range ss.running {
 		cancels = append(cancels, cancel)
@@ -74,9 +86,11 @@ func (m methods) SearchServer(account string, words []string) (int64, *dbus.Erro
 	if b == nil {
 		return 0, dbusError(fmt.Errorf("account %s isn't configured: %w", account, imapsync.ErrNotFound))
 	}
-	id, sctx := m.s.searches.start(m.s.baseCtx())
+	id, sctx, err := m.s.searches.start(m.s.baseCtx())
+	if err != nil {
+		return 0, dbusError(err)
+	}
 	m.s.log.Info("server search", "account", account, "id", id, "words", len(words))
-	m.s.searches.wg.Add(1)
 	go func() {
 		defer m.s.searches.wg.Done()
 		defer m.s.searches.stop(id)

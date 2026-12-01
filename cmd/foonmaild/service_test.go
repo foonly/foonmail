@@ -105,6 +105,7 @@ type serviceEnv struct {
 	backend *fakeBackend
 	outbox  *fakeOutbox
 	hub     *hub
+	svc     *service
 	inbox   int64
 	bus     *dbustest.Bus
 	woken   chan struct{} // Sync was called
@@ -140,7 +141,7 @@ func newServiceEnv(t *testing.T) *serviceEnv {
 	}
 	h.signals = svc
 	go h.run(ctx)
-	return &serviceEnv{t: t, client: rpc.NewClient(bus.Conn()), backend: b, outbox: fo, hub: h,
+	return &serviceEnv{t: t, client: rpc.NewClient(bus.Conn()), backend: b, outbox: fo, hub: h, svc: svc,
 		inbox: h.accounts["home"].inbox, bus: bus, woken: woken}
 }
 
@@ -378,6 +379,13 @@ func TestServiceSearch(t *testing.T) {
 	}
 	if _, err := e.client.SearchServer(callCtx(t), "nobody", []string{"x"}); !errors.Is(err, rpc.ErrNotFound) {
 		t.Errorf("SearchServer of an unknown account: %v", err)
+	}
+
+	// Shutting down waits for the searches, and none start after it.
+	e.svc.close()
+	if _, err := e.client.SearchServer(callCtx(t), "home", []string{"x"}); err == nil ||
+		!strings.Contains(err.Error(), errShuttingDown.Error()) {
+		t.Errorf("SearchServer after close: %v", err)
 	}
 }
 
