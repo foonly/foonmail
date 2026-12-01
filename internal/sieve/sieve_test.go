@@ -214,3 +214,17 @@ func TestClient(t *testing.T) {
 func ioReadFull(r *bufio.Reader, buf []byte) (int, error) { return io.ReadFull(r, buf) }
 
 func itoa(n int) string { return strconv.Itoa(n) }
+
+// One response is bounded as a whole, not just line by line: each literal
+// here is allowed, their sum isn't.
+func TestResponseTooLong(t *testing.T) {
+	lit := "{8000000}\r\n" + strings.Repeat("x", 8000000) + "\r\n"
+	c := &Client{r: bufio.NewReader(strings.NewReader(strings.Repeat(lit, 3) + "OK\r\n"))}
+	if _, err := c.response(); err == nil || !strings.Contains(err.Error(), "too long") {
+		t.Errorf("err = %v, want response too long", err)
+	}
+	c = &Client{r: bufio.NewReader(strings.NewReader(lit + "OK\r\n"))}
+	if lines, err := c.response(); err != nil || len(lines) != 1 || len(lines[0][0]) != 8000000 {
+		t.Errorf("one literal: %d lines, err %v", len(lines), err)
+	}
+}

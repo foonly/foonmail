@@ -24,6 +24,7 @@ type Client struct {
 	conn net.Conn
 	r    *bufio.Reader
 	caps map[string]string
+	left int // bytes the response being read may still have; see response
 }
 
 // Dial connects to addr (host:port), upgrades to TLS with STARTTLS and
@@ -173,8 +174,14 @@ func (c *Client) readCaps() error {
 	return nil
 }
 
+// maxResponseBytes bounds one response, all its lines together. The
+// per-line limits alone allow 256 literals of 16 MiB each per line, and any
+// number of lines.
+const maxResponseBytes = 1 << 24
+
 // response reads lines until the final OK, NO or BYE.
 func (c *Client) response() ([][]string, error) {
+	c.left = maxResponseBytes
 	var lines [][]string
 	for {
 		items, err := c.readLine()
@@ -210,6 +217,9 @@ func (c *Client) readLine() ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
+		if err := c.take(1); err != nil {
+			return nil, err
+		}
 		switch {
 		case b == '\r':
 		case b == '\n':
@@ -218,6 +228,9 @@ func (c *Client) readLine() ([]string, error) {
 		case b == '"':
 			s, err := c.readQuoted()
 			if err != nil {
+				return nil, err
+			}
+			if err := c.take(len(s)); err != nil {
 				return nil, err
 			}
 			items = append(items, s)
@@ -243,6 +256,9 @@ func (c *Client) readLine() ([]string, error) {
 					return nil, errors.New("response code too long")
 				}
 			}
+			if err := c.take(sb.Len()); err != nil {
+				return nil, err
+			}
 			items = append(items, sb.String())
 		default:
 			var sb strings.Builder
@@ -260,6 +276,9 @@ func (c *Client) readLine() ([]string, error) {
 				if sb.Len() > maxLineBytes {
 					return nil, errors.New("response atom too long")
 				}
+			}
+			if err := c.take(sb.Len()); err != nil {
+				return nil, err
 			}
 			items = append(items, sb.String())
 		}
@@ -301,6 +320,10 @@ func (c *Client) readLiteral() (string, error) {
 	if err != nil || n < 0 || n > 1<<24 {
 		return "", fmt.Errorf("bad literal {%s", spec)
 	}
+	// Checked before the buffer is made.
+	if err := c.take(n); err != nil {
+		return "", err
+	}
 	if crlf, err := c.r.ReadString('\n'); err != nil || strings.TrimSpace(crlf) != "" {
 		return "", fmt.Errorf("bad literal start %q", crlf)
 	}
@@ -309,6 +332,14 @@ func (c *Client) readLiteral() (string, error) {
 		return "", err
 	}
 	return string(buf), nil
+}
+
+// take counts n bytes against the response's limit.
+func (c *Client) take(n int) error {
+	if c.left -= n; c.left < 0 {
+		return errors.New("response too long")
+	}
+	return nil
 }
 
 func quote(s string) string {
